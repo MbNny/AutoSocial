@@ -1,0 +1,16 @@
+# Runtime data & secrets
+data/
+*.db
+*.db-shm
+*.db-wal
+*.json
+.env
+docker-compose.yml
+HANDOFF.md
+
+# Backups & Python cache
+__pycache__/
+*.pyc
+app.py.*
+*.bak
+.DS_Store

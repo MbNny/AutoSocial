@@ -1,0 +1,27 @@
+services:
+  x-bot:
+    build:
+      context: .
+      network: host
+    container_name: x-bot
+    restart: unless-stopped
+    init: true
+    ipc: host
+    network_mode: host
+    mem_limit: 1024m
+    environment:
+      - TZ=Asia/Singapore
+    command: ["uvicorn", "app:app", "--app-dir", "/app/src", "--host", "0.0.0.0", "--port", "8090", "--reload", "--reload-dir", "/app/src"]
+    volumes:
+      - ./data:/app/data
+      - /volume1:/app/nas_root
+      - ./:/app/src:ro
+
+  # Optional: required for Buffer to fetch NAS media over HTTPS
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: x-bot-tunnel
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 128m
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN}
