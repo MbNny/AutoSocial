@@ -259,6 +259,10 @@ def get_db():
 def init_db():
     with get_db() as conn:
         conn.execute("BEGIN")
+        conn.execute("""CREATE TABLE IF NOT EXISTS archived_accounts (
+            name TEXT PRIMARY KEY COLLATE NOCASE, platform TEXT NOT NULL,
+            connector TEXT NOT NULL, archived_at TEXT NOT NULL
+        )""")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS posts (
@@ -2132,7 +2136,7 @@ def set_admin_password(password: str) -> None:
 
 RBAC_MODULES = [
     "overview", "manual", "watch", "text",
-    "queue", "history", "accounts", "analytics", "account-mgr", "settings", "users",
+    "queue", "history", "accounts", "analytics", "account-mgr", "archived-accounts", "settings", "users",
 ]
 RBAC_MODULE_LABELS = {
     "overview": "概览",
@@ -2144,6 +2148,7 @@ RBAC_MODULE_LABELS = {
     "accounts": "账号实况",
     "analytics": "数据分析",
     "account-mgr": "账号管理",
+    "archived-accounts": "历史账号",
     "settings": "系统设置",
     "users": "用户管理",
 }
@@ -2303,6 +2308,8 @@ def check_route_permission(user: dict, method: str, path: str) -> Optional[str]:
         return None if (perms & {"text", "manual", "watch"}) else "当前账号没有「文案库」权限"
     if path.startswith("/api/telegram"):
         return None if (perms & {"manual", "watch", "account-mgr", "telegram"}) else "当前账号没有「Telegram」权限"
+    if path.startswith("/api/archived-accounts"):
+        return None if (perms & {"account-mgr", "archived-accounts"}) else "当前账号没有「历史账号」权限"
     if path.startswith("/api/accounts/live"):
         return None if "accounts" in perms else "当前账号没有「账号实况」权限"
     if path.startswith("/api/accounts") or path.startswith("/api/bsky-accounts"):
@@ -3799,51 +3806,129 @@ def api_update_bsky_label(name: str, payload: dict = Body(...)):
     return {"status": "ok", "self_label": lbl}
 
 
+@app.get("/api/archived-accounts")
+def list_archived_accounts():
+    with get_db() as conn:
+        return [dict(row) for row in conn.execute(
+            """SELECT a.name, a.platform, a.connector, a.archived_at,
+                      (SELECT COUNT(*) FROM posts p WHERE lower(p.account)=lower(a.name)) AS post_count,
+                      (SELECT COUNT(*) FROM tweet_analytics t WHERE lower(t.account)=lower(a.name)) AS analytics_count
+               FROM archived_accounts a ORDER BY archived_at DESC, name"""
+        )]
+
+
 @app.delete("/api/bsky-accounts/{name}")
 def api_delete_bsky_account(name: str):
-    acc_name = safe_account_name(name)
-    bsky_map = get_bsky_accounts()
-    if acc_name not in bsky_map:
+    acc = safe_account_name(name)
+    if acc not in get_bsky_accounts():
         raise HTTPException(status_code=404, detail="Bluesky 账号不存在")
-    del bsky_map[acc_name]
-    save_bsky_accounts(bsky_map)
-    return {"status": "deleted"}
+    return delete_account(acc, keep_history=True)
 
 
 @app.delete("/api/accounts/{name}")
-def delete_account(name: str):
+def delete_account(name: str, keep_history: bool = True):
     acc = safe_account_name(name)
-    removed = False
-
     bsky_map = get_bsky_accounts()
+    bcfg = get_buffer_settings()
+    channels = dict(bcfg["channel_map"])
+    owners = dict(bcfg.get("channel_owner") or {})
+    with get_db() as conn:
+        archived = conn.execute("SELECT platform FROM archived_accounts WHERE lower(name)=lower(?)", (acc,)).fetchone()
+    if acc not in bsky_map and acc not in channels and acc not in owners and not archived:
+        raise HTTPException(status_code=404, detail="账号不存在")
+
+    platform = "bsky" if acc in bsky_map else bcfg["channel_platforms"].get(acc, archived["platform"] if archived else "x")
+    uploaded_paths = []
+    screenshot_paths = []
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE watch_rules SET enabled=0 WHERE lower(account)=lower(?)", (acc,))
+        conn.execute(
+            """UPDATE posts SET status='failed', error_msg='账号已移除，取消待发'
+               WHERE lower(account)=lower(?) AND status IN ('pending','weekly','running','uncertain')""", (acc,)
+        )
+        conn.execute("DELETE FROM analytics_sources WHERE lower(account)=lower(?)", (acc,))
+        conn.execute("DELETE FROM weekly_slots WHERE lower(account)=lower(?)", (acc,))
+
+        # Remove disconnected destinations from approved drafts so theme scheduling cannot reuse them.
+        for draft in conn.execute("SELECT id, body FROM content_drafts").fetchall():
+            try:
+                body = json.loads(draft["body"])
+            except (ValueError, TypeError):
+                continue
+            targets = body.get("targets") or []
+            if not isinstance(targets, list):
+                continue
+            remaining = [target for target in targets if not isinstance(target, dict) or str(target.get("account") or "").lower() != acc.lower()]
+            if len(remaining) != len(targets):
+                body["targets"] = remaining
+                state = "archived" if not remaining else "returned"
+                conn.execute(
+                    """UPDATE content_drafts SET body=?, status=?, category_id=CASE WHEN ? THEN NULL ELSE category_id END,
+                       version=version+1, review_note='账号已移除' WHERE id=?""",
+                    (json.dumps(body, ensure_ascii=False), state, int(not remaining), draft["id"]),
+                )
+
+        if keep_history:
+            conn.execute(
+                "INSERT OR REPLACE INTO archived_accounts(name,platform,connector,archived_at) VALUES(?,?,?,?)",
+                (acc, platform, "atproto" if platform == "bsky" else "buffer", datetime.now(TZ).isoformat(timespec="seconds")),
+            )
+        else:
+            post_ids = [r["id"] for r in conn.execute("SELECT id FROM posts WHERE lower(account)=lower(?)", (acc,))]
+            analytics_ids = [r["id"] for r in conn.execute("SELECT id FROM tweet_analytics WHERE lower(account)=lower(?)", (acc,))]
+            uploaded_paths = [r["image_path"] for r in conn.execute(
+                "SELECT DISTINCT image_path FROM posts WHERE lower(account)=lower(?) AND image_path LIKE ?",
+                (acc, str(UPLOAD_DIR.resolve()) + "/%"),
+            )]
+            screenshot_paths = [r["screenshot_path"] for r in conn.execute(
+                "SELECT DISTINCT screenshot_path FROM posts WHERE lower(account)=lower(?) AND screenshot_path IS NOT NULL",
+                (acc,),
+            )]
+            if post_ids:
+                marks = ",".join("?" for _ in post_ids)
+                conn.execute(f"DELETE FROM content_deliveries WHERE post_id IN ({marks})", post_ids)
+                conn.execute(f"DELETE FROM native_post_metrics WHERE post_id IN ({marks})", post_ids)
+                conn.execute(f"DELETE FROM media_tokens WHERE post_id IN ({marks})", post_ids)
+                conn.execute(f"DELETE FROM tweet_analytics WHERE post_id IN ({marks})", post_ids)
+            if analytics_ids:
+                marks = ",".join("?" for _ in analytics_ids)
+                conn.execute(f"DELETE FROM planning_samples WHERE analytics_id IN ({marks})", analytics_ids)
+            conn.execute("DELETE FROM posts WHERE lower(account)=lower(?)", (acc,))
+            conn.execute("DELETE FROM tweet_analytics WHERE lower(account)=lower(?)", (acc,))
+            conn.execute("DELETE FROM used_fingerprints WHERE lower(account)=lower(?)", (acc,))
+            conn.execute("DELETE FROM watch_rules WHERE lower(account)=lower(?)", (acc,))
+            conn.execute("DELETE FROM archived_accounts WHERE lower(name)=lower(?)", (acc,))
+
     if acc in bsky_map:
         del bsky_map[acc]
         save_bsky_accounts(bsky_map)
-        removed = True
+    channels.pop(acc, None)
+    owners.pop(acc, None)
+    channel_platforms = dict(bcfg.get("platform_by_channel") or {})
+    for channel_id in list(channel_platforms):
+        if channel_id not in channels.values():
+            channel_platforms.pop(channel_id, None)
+    save_buffer_settings(channel_map=channels, channel_owner=owners, platform_by_channel=channel_platforms)
 
-    bcfg = get_buffer_settings()
-    ch_map = dict(bcfg["channel_map"])
-    ch_owner = dict(bcfg.get("channel_owner") or {})
-    if acc in ch_map or acc in ch_owner:
-        ch_map.pop(acc, None)
-        ch_owner.pop(acc, None)
-        with get_db() as conn:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_map', ?)", (json.dumps(ch_map, ensure_ascii=False),))
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_owner', ?)", (json.dumps(ch_owner, ensure_ascii=False),))
-        removed = True
-
-    if not removed:
-        raise HTTPException(status_code=404, detail="账号不存在")
-
-    tags_map = get_account_tags()
-    if acc in tags_map:
-        tags_map.pop(acc, None)
-        save_account_tags(tags_map)
-
+    tags = get_account_tags()
+    tags.pop(acc, None)
+    save_account_tags(tags)
+    active = _active_map()
+    active = {key: value for key, value in active.items() if key.lower() != acc.lower()}
     with get_db() as conn:
-        conn.execute("UPDATE watch_rules SET enabled = 0 WHERE account = ?", (acc,))
-        conn.execute("DELETE FROM analytics_sources WHERE account = ?", (acc,))
-    return {"status": "deleted"}
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('account_active_hours',?)", (json.dumps(active, ensure_ascii=False),))
+        for raw_path in uploaded_paths:
+            path = Path(raw_path).resolve()
+            if path.is_relative_to(UPLOAD_DIR.resolve()) and not conn.execute(
+                "SELECT 1 FROM posts WHERE image_path=? LIMIT 1", (str(path),)
+            ).fetchone():
+                path.unlink(missing_ok=True)
+        for raw_path in screenshot_paths:
+            path = (SCREENSHOT_DIR / Path(raw_path).name).resolve()
+            if path.is_relative_to(SCREENSHOT_DIR.resolve()):
+                path.unlink(missing_ok=True)
+    return {"status":"deleted", "history_kept":keep_history, "account":acc}
 
 
 @app.get("/api/summary")
@@ -7127,6 +7212,7 @@ def _index_source() -> str:
   <button type="button" class="nav-item" id="nav-ai" onclick="switchTab('ai')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/></svg></span>AI 工具</button>
   <div class="nav-group" id="navGroup-system">系统</div>
   <button type="button" class="nav-item" id="nav-account-mgr" onclick="switchTab('account-mgr')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14.5 8.5l2 2"/></svg></span>账号管理</button>
+  <button type="button" class="nav-item" id="nav-archived-accounts" onclick="switchTab('archived-accounts')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8M9 12h6"/></svg></span>历史账号</button>
   <button type="button" class="nav-item" id="nav-settings" onclick="switchTab('settings')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></span>设置</button>
   <button type="button" class="nav-item" id="nav-users" onclick="switchTab('users')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2 .8 3.5 2.9 3.5 5.7"/></svg></span>用户管理</button>
   <div id="navUserBox" style="margin-top:auto;padding:10px;border-top:1px solid var(--line);font-size:12px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between;gap:6px;" hidden></div>
@@ -7763,6 +7849,15 @@ def _index_source() -> str:
       </form>
     </div>
 
+  </section>
+
+  <section id="tabArchivedAccounts" class="page" hidden>
+    <p class="page-desc">保留历史的账号不会参与发布与自动取料。彻底删除会清除该账号的帖子、分析与关联素材记录。</p>
+    <div class="card">
+      <div class="card-h"><h3>历史账号</h3><div class="actions"><button type="button" class="sec sm" onclick="loadArchivedAccounts()">刷新</button></div></div>
+      <div class="tbl-wrap"><table><thead><tr><th>账号</th><th>平台</th><th>移除时间</th><th class="num">帖子</th><th class="num">分析记录</th><th></th></tr></thead>
+        <tbody id="archivedAccountBody"></tbody></table></div>
+    </div>
   </section>
 
   <section id="tabAiMenu" class="page" hidden>
@@ -8500,6 +8595,7 @@ const TAB_META = {
   analytics: ['数据分析', 'tabAnalytics'], settings: ['设置', 'tabSettings'], accounts: ['账号实况', 'tabAccounts'],
   ai: ['AI 工具', 'tabAiMenu'],
   'account-mgr': ['账号管理', 'tabAccountMgr'],
+  'archived-accounts': ['历史账号', 'tabArchivedAccounts'],
   users: ['用户管理', 'tabUsers'],
 };
 let currentUser = null;
@@ -8854,7 +8950,7 @@ function hasPerm(mod) {
 }
 function firstAllowedTab() {
   if (!currentUser || !Array.isArray(currentUser.permissions) || !currentUser.permissions.length) return 'overview';
-  for (const k of ['overview', 'queue', 'history', 'accounts', 'analytics', 'manual', 'watch', 'text', 'ai', 'telegram', 'account-mgr', 'settings', 'users']) {
+  for (const k of ['overview', 'queue', 'history', 'accounts', 'analytics', 'manual', 'watch', 'text', 'ai', 'telegram', 'account-mgr', 'archived-accounts', 'settings', 'users']) {
     if (hasPerm(k)) return k;
   }
   return 'overview';
@@ -9144,6 +9240,7 @@ function switchTab(tab) {
   if (tab === 'watch') loadQueueGroups();
   if (tab === 'account-mgr' || tab === 'watch') loadAccActive().then(() => { if (tab === 'account-mgr') { loadAccounts(); renderTelegramAccountsInTable(); } });
   if (tab === 'account-mgr') { openBufferModal(); loadAccounts(); loadAnalysisSources(); tgLoadSettings(); }
+  if (tab === 'archived-accounts') loadArchivedAccounts();
   if (tab === 'settings') { loadAiSettings(); loadMediaSettings(); loadSystemSettings(); }
   if (tab === 'accounts') loadAccountsLive();
   if (tab === 'users') loadUsers();
@@ -10490,11 +10587,7 @@ async function updateBskyLabel(name, lbl) {
     alert('更新标签失败');
   }
 }
-async function delBskyAccount(name) {
-  if (!confirm(`确定移除 Bluesky 账号 [${name}] 吗？`)) return;
-  await fetch(`/api/bsky-accounts/${encodeURIComponent(name)}`, { method: 'DELETE' });
-  loadAccounts();
-}
+async function delBskyAccount(name) { return delAccount(name); }
 async function openBufferModal() {
   const cfg = await fetch('/api/buffer-settings').then(x => x.json());
   bufferCfgCache = cfg;
@@ -10583,15 +10676,34 @@ async function syncBufferChannels() {
     document.getElementById('bufSyncMsg').innerText = data.detail || '同步失败';
   }
 }
+async function loadArchivedAccounts() {
+  const body = document.getElementById('archivedAccountBody');
+  if (!body) return;
+  try {
+    const rows = await fetch('/api/archived-accounts').then(r => r.json());
+    body.innerHTML = rows.length ? rows.map(row => `<tr><td>${esc(row.name)}</td><td>${esc(row.platform)}</td>
+      <td>${fmtDt(row.archived_at)}</td><td class="num">${row.post_count}</td><td class="num">${row.analytics_count}</td>
+      <td><button type="button" class="del" onclick="delArchivedAccount('${esc(row.name)}')">彻底删除</button></td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">暂无历史账号</td></tr>';
+  } catch { body.innerHTML = '<tr><td colspan="6" class="status-failed">读取历史账号失败</td></tr>'; }
+}
+async function delArchivedAccount(name) {
+  if (!confirm(`彻底删除历史账号 [${name}] 及其帖子与分析记录？此操作无法撤销。`)) return;
+  const response = await fetch(`/api/accounts/${encodeURIComponent(name)}?keep_history=false`, {method:'DELETE'});
+  const data = await response.json();
+  if (!response.ok) { alert(data.detail || '删除失败'); return; }
+  await Promise.all([loadArchivedAccounts(), loadHistory(), loadAnalytics(), loadSummary()]);
+}
 async function delAccount(name) {
-  if (!confirm(`确定移除账号 [${name}] 吗？（仅解除绑定并停用其取料规则，不删除历史记录）`)) return;
-  const r = await fetch(`/api/accounts/${encodeURIComponent(name)}`, { method: 'DELETE' });
-  if (r.ok) {
-    await loadAccounts();
-    if (typeof loadWatchRules === 'function') loadWatchRules();
-  } else {
-    alert('移除失败');
-  }
+  const keep = confirm(`移除账号 [${name}]？\n\n确定：保留帖子和分析，移入“历史账号”。\n取消：继续选择是否彻底删除。`);
+  if (!keep && !confirm(`彻底删除账号 [${name}] 的帖子、分析及素材使用记录？此操作无法撤销。`)) return;
+  const response = await fetch(`/api/accounts/${encodeURIComponent(name)}?keep_history=${keep}`, {method:'DELETE'});
+  const data = await response.json();
+  if (!response.ok) { alert(data.detail || '移除失败'); return; }
+  await Promise.all([loadAccounts(), loadArchivedAccounts(), loadHistory(), loadAnalytics(), loadSummary()]);
+  if (typeof loadWatchRules === 'function') await loadWatchRules();
+  if (typeof loadPosts === 'function') await loadPosts();
+  toast(keep ? '账号已移入历史账号，历史已保留' : '账号及历史数据已删除', 'success');
 }
 function onLocalFiles(input) {
   const acc = document.getElementById('mAccount').value || (accountsList[0] || 'default');
@@ -11795,7 +11907,7 @@ function applyUserPermissions() {
   const gTrk = document.getElementById('navGroup-track');
   if (gTrk) gTrk.hidden = !['queue', 'history', 'accounts', 'analytics'].some(hasPerm);
   const gSys = document.getElementById('navGroup-system');
-  if (gSys) gSys.hidden = !['account-mgr', 'settings', 'users'].some(hasPerm);
+  if (gSys) gSys.hidden = !['account-mgr', 'archived-accounts', 'settings', 'users'].some(hasPerm);
 
   const newBtn = document.getElementById('topbarNewPostBtn');
   if (newBtn) newBtn.hidden = currentUser.role === 'viewer' || !hasPerm('manual');
