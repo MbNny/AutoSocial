@@ -4,6 +4,7 @@ data/
 *.db-shm
 *.db-wal
 *.json
+!i18n/*.json
 .env
 docker-compose.yml
 HANDOFF.md

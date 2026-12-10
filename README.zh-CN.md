@@ -4,7 +4,7 @@
 
 AutoSocial 是一个可自行部署的小型 Web 应用，用来从本地素材文件夹定时发布社交媒体内容。它用 Python（FastAPI、APScheduler、SQLite）编写，通过 Docker 运行，可以部署在 NAS 或 Linux 服务器上。
 
-这个项目最初是作者自用的工具，现按原样开源。Web 界面为简体中文。
+这个项目最初是作者自用的工具，现按原样开源。Web 界面支持英文（默认）和简体中文，也可以添加其他语言（见「界面语言」）。
 
 ## 功能
 
@@ -61,6 +61,7 @@ docker compose up -d --build
 |---|---|---|---|
 | `AUTOSOCIAL_ADMIN_PASSWORD` | **是** | – | 内置管理员的密码。如果为空且没有其他用户，后台接口会返回 503。之后可以在界面里修改。 |
 | `AUTOSOCIAL_ADMIN_USER` | 否 | `admin` | 内置管理员的用户名。 |
+| `AUTOSOCIAL_LANG` | 否 | `en` | 默认界面语言：`en` 或 `zh-CN`。每个浏览器都可以在侧边栏底部的语言菜单里切换。 |
 | `AUTOSOCIAL_TZ` | 否 | 先读 `TZ`，否则 `UTC` | IANA 时区名（例如 `Asia/Shanghai`、`Asia/Singapore`），用于排程、活跃时段和界面时钟。 |
 | `AUTOSOCIAL_DATA_DIR` | 否 | `/app/data` | 数据库、设置、缩略图和备份的位置，请挂载为数据卷。 |
 | `AUTOSOCIAL_MEDIA_DIR` | 否 | `/app/nas_root` | 容器内素材库的根目录。 |
@@ -69,6 +70,27 @@ docker compose up -d --build
 | `CLOUDFLARED_TOKEN` | 仅使用隧道时 | – | 可选 `cloudflared` 服务的 Cloudflare Tunnel token。 |
 
 在界面里填写的 API key（Buffer、Bluesky、Telegram、AI）保存在数据目录里，不会打包进镜像。
+
+## 界面语言
+
+界面原文是简体中文，运行时根据 `i18n/` 文件夹里的翻译文件切换语言。`i18n/en.json` 是英文翻译。
+
+- **默认语言**：设置 `AUTOSOCIAL_LANG`（`en` 或 `zh-CN`）。不设置时默认英文。如果想像以前一样使用中文界面，请设为 `zh-CN`。
+- **按浏览器切换**：在侧边栏底部的语言菜单里选择。选择会保存在 cookie 里，所以不同用户可以用不同语言。直接打开 `/?lang=zh-CN` 效果相同。
+- **接口错误提示**也会跟随这个选择。之前已经保存下来的文字（规则备注、发送错误）和内置队列分组的名称保持原来的语言。
+
+添加新语言：把 `i18n/en.json` 复制为 `i18n/<语言代码>.json`（例如 `i18n/ja.json`），修改 `_meta.name`，然后翻译各个值。键是中文原文，不要修改。`ui` 里的译文不要包含引号、反引号、`<`、`>`、`$`、花括号和反斜杠。重新构建镜像后，新语言就会出现在菜单里。
+
+## 没有 NAS 时的部署方式
+
+只要能运行 Docker 就能运行 AutoSocial。无论选哪种方式，都要设置 `AUTOSOCIAL_ADMIN_PASSWORD`，并且把数据目录（`AUTOSOCIAL_DATA_DIR`）和素材目录（`AUTOSOCIAL_MEDIA_DIR`）放在持久化存储上，否则更换容器后数据库和已发文件记录都会丢失。
+
+| 方式 | 费用 | 说明 |
+|---|---|---|
+| **VPS**（推荐）：Hetzner、DigitalOcean、Vultr、Linode（Akamai）、AWS Lightsail | 小规格约每月 4–6 美元 | 安装 Docker 和 Docker Compose，把素材上传到服务器上的一个文件夹，在 `docker-compose.yml` 里把素材卷指向它，然后运行 `docker compose up -d --build`。不要通过普通 HTTP 直接开放 8090 端口：请放在带 HTTPS 的反向代理后面，或者通过 VPN、SSH 隧道访问。 |
+| **Oracle Cloud 永久免费**（ARM 实例） | 免费 | 用法和 VPS 相同。注册账号和申请免费 ARM 资源可能比较难通过。 |
+| **Fly.io、Railway、Render** | 按用量计费，可能产生额外费用 | 数据目录和素材目录都需要持久化卷，卷或常驻实例可能需要付费。只能运行一个实例（SQLite）。 |
+| **旧电脑或树莓派**，配合 Cloudflare Tunnel | 只有电费 | 部署方式和 NAS 相同。机器需要一直开着才能按时发帖。隧道只用于 `/public-media/*`（见下文）。 |
 
 ## Buffer 媒体中转（可选）
 

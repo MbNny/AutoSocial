@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import functools
+import html
 import hashlib
 import hmac
 import http.client
@@ -29,6 +31,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request as WebRequest, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 TZ = ZoneInfo(os.environ.get("AUTOSOCIAL_TZ") or os.environ.get("TZ") or "UTC")
 DATA_DIR = Path(os.environ.get("AUTOSOCIAL_DATA_DIR", "/app/data")).resolve()
@@ -47,6 +50,101 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_DIR = DATA_DIR / "thumbs"
 THUMB_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Interface language (i18n)
+# The UI source text is Simplified Chinese (zh-CN). Every other language is one
+# file, i18n/<code>.json, that maps the Chinese source strings to translations:
+#   {"_meta": {"name": "English"}, "ui": {...}, "server": {...}}
+# "ui" entries replace whole text fragments of the web page; "server" entries
+# replace text inside API error messages. To add a language, copy en.json to
+# i18n/<code>.json and translate the values.
+# ---------------------------------------------------------------------------
+I18N_DIR = Path(os.environ.get("AUTOSOCIAL_I18N_DIR") or (Path(__file__).resolve().parent / "i18n"))
+SOURCE_LANG = "zh-CN"
+LANG_COOKIE = "autosocial_lang"
+# A run of page text that contains CJK, bounded by quotes, tags, template
+# placeholders or line breaks. The same pattern finds the keys in en.json.
+_UI_SEGMENT = re.compile(r"[^\n'\"`<>{}$\\]*[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef][^\n'\"`<>{}$\\]*")
+# Characters that would break the HTML/JS context a fragment sits in.
+_UI_UNSAFE = str.maketrans({"'": "\u2019", '"': "\u201d", "`": "\u2018", "<": "\u2039", ">": "\u203a", "$": "", "{": "(", "}": ")", "\\": "/"})
+
+
+def _load_languages() -> dict:
+    langs = {SOURCE_LANG: {"name": "简体中文", "ui": {}, "server": []}}
+    if I18N_DIR.is_dir():
+        for f in sorted(I18N_DIR.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"[i18n] skipping {f.name}: {exc}")
+                continue
+            ui = {str(k): str(v).translate(_UI_UNSAFE) for k, v in (data.get("ui") or {}).items()}
+            server = sorted(((str(k), str(v)) for k, v in (data.get("server") or {}).items() if k), key=lambda kv: -len(kv[0]))
+            langs[f.stem] = {"name": (data.get("_meta") or {}).get("name") or f.stem, "ui": ui, "server": server}
+    return langs
+
+
+LANGUAGES = _load_languages()
+
+
+def match_lang(code) -> Optional[str]:
+    """Map 'en', 'en-US', 'zh', 'zh-cn' ... to an available language code."""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    code = code.strip().replace("_", "-").lower()
+    for k in LANGUAGES:
+        if k.lower() == code:
+            return k
+    base = code.split("-")[0]
+    for k in LANGUAGES:
+        if k.split("-")[0].lower() == base:
+            return k
+    return None
+
+
+DEFAULT_LANG = match_lang(os.environ.get("AUTOSOCIAL_LANG") or "en") or ("en" if "en" in LANGUAGES else SOURCE_LANG)
+
+
+def request_lang(request) -> str:
+    """?lang= wins, then the language cookie, then AUTOSOCIAL_LANG."""
+    return (match_lang(request.query_params.get("lang"))
+            or match_lang(request.cookies.get(LANG_COOKIE))
+            or DEFAULT_LANG)
+
+
+def translate_ui(text: str, lang: str) -> str:
+    table = LANGUAGES.get(lang, {}).get("ui")
+    if not table:
+        return text
+
+    def sub(m):
+        seg = m.group(0)
+        core = seg.strip()
+        tr = table.get(core)
+        if tr is None:
+            return seg
+        lead = seg[:len(seg) - len(seg.lstrip())]
+        trail = seg[len(seg.rstrip()):]
+        return lead + tr + trail
+
+    return _UI_SEGMENT.sub(sub, text)
+
+
+def translate_server(text, lang: str):
+    """Translate a server message (e.g. an error detail). Non-strings pass through."""
+    pairs = LANGUAGES.get(lang, {}).get("server")
+    if not pairs or not isinstance(text, str):
+        return text
+    for src, dst in pairs:
+        if src in text:
+            text = text.replace(src, dst)
+    return text
+
+
+def translate_labels(labels: dict, lang: str) -> dict:
+    return {k: translate_server(v, lang) for k, v in labels.items()}
+
 
 publish_lock = asyncio.Lock()
 watch_lock = asyncio.Lock()
@@ -2157,11 +2255,20 @@ async def protect_admin(request: WebRequest, call_next):
     request.state.user = user
     denied = check_route_permission(user, request.method, request.scope["path"])
     if denied:
-        return JSONResponse({"detail": denied}, status_code=403)
+        return JSONResponse({"detail": translate_server(denied, request_lang(request))}, status_code=403)
 
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def translated_http_exception(request: WebRequest, exc: StarletteHTTPException):
+    """Same response as FastAPI's default handler, with the detail translated."""
+    headers = getattr(exc, "headers", None)
+    if exc.status_code in (204, 304):
+        return JSONResponse(None, status_code=exc.status_code, headers=headers)
+    return JSONResponse({"detail": translate_server(exc.detail, request_lang(request))}, status_code=exc.status_code, headers=headers)
 
 
 @app.api_route("/public-media/{token}", methods=["GET", "HEAD"])
@@ -2876,12 +2983,15 @@ def api_get_me(request: WebRequest):
     user = getattr(request.state, "user", None)
     if not user:
         raise HTTPException(status_code=401, detail="未登录")
+    lang = request_lang(request)
     return {
         **user,
+        "role_label": translate_server(user.get("role_label"), lang),
         "role_presets": RBAC_ROLE_PRESETS,
-        "role_labels": RBAC_ROLE_LABELS,
-        "module_labels": RBAC_MODULE_LABELS,
+        "role_labels": translate_labels(RBAC_ROLE_LABELS, lang),
+        "module_labels": translate_labels(RBAC_MODULE_LABELS, lang),
         "modules": RBAC_MODULES,
+        "lang": lang,
     }
 
 
@@ -2910,14 +3020,20 @@ def api_change_my_password(request: WebRequest, payload: dict = Body(...)):
 
 
 @app.get("/api/users")
-def api_list_users():
+def api_list_users(request: WebRequest):
+    lang = request_lang(request)
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    users = []
+    for r in rows:
+        u = _row_to_user(r)
+        u["role_label"] = translate_server(u.get("role_label"), lang)
+        users.append(u)
     return {
-        "users": [_row_to_user(r) for r in rows],
+        "users": users,
         "role_presets": RBAC_ROLE_PRESETS,
-        "role_labels": RBAC_ROLE_LABELS,
-        "module_labels": RBAC_MODULE_LABELS,
+        "role_labels": translate_labels(RBAC_ROLE_LABELS, lang),
+        "module_labels": translate_labels(RBAC_MODULE_LABELS, lang),
         "modules": RBAC_MODULES,
     }
 
@@ -5860,10 +5976,30 @@ def api_build():
     return {"build": APP_BUILD}
 
 
+@functools.lru_cache(maxsize=None)
+def render_index(lang: str) -> str:
+    options = "".join(
+        f'<option value="{html.escape(code)}"{" selected" if code == lang else ""}>{html.escape(meta["name"])}</option>'
+        for code, meta in LANGUAGES.items()
+    )
+    page = translate_ui(_index_source(), lang)
+    return (page.replace("__UI_LANG__", html.escape(lang))
+                .replace("__LANG_OPTIONS__", options)
+                .replace("__APP_BUILD__", APP_BUILD))
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(request: WebRequest):
+    lang = request_lang(request)
+    response = HTMLResponse(render_index(lang))
+    if match_lang(request.query_params.get("lang")):
+        response.set_cookie(LANG_COOKIE, lang, max_age=365 * 86400, samesite="lax")
+    return response
+
+
+def _index_source() -> str:
     return r"""<!doctype html>
-<html lang="zh-CN">
+<html lang="__UI_LANG__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -5901,6 +6037,8 @@ def index():
   .nav-item .nbadge { margin-left:auto; font-size:11px; font-weight:700; padding:0 7px; border-radius:99px; background:#334155; color:#e2e8f0; line-height:18px; }
   .nav-item .nbadge.bad { background:#dc2626; color:#fff; }
   .nav-foot { margin-top:auto; font-size:11.5px; color:#64748b; padding:10px; }
+  .lang-switch { display:flex; align-items:center; gap:6px; margin-bottom:8px; }
+  .lang-switch select { flex:1; min-width:0; font-size:12px; padding:3px 6px; }
   .main { flex:1; min-width:0; display:flex; flex-direction:column; }
   .topbar { position:sticky; top:0; z-index:20; background:rgba(246,247,249,.92); backdrop-filter:blur(8px); border-bottom:1px solid var(--line); padding:14px 28px; display:flex; align-items:center; gap:16px; }
   .topbar h1 { font-size:19px; margin:0; font-weight:700; white-space:nowrap; }
@@ -6231,7 +6369,7 @@ def index():
   <button type="button" class="nav-item" id="nav-settings" onclick="switchTab('settings')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></span>设置</button>
   <button type="button" class="nav-item" id="nav-users" onclick="switchTab('users')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2 .8 3.5 2.9 3.5 5.7"/></svg></span>用户管理</button>
   <div id="navUserBox" style="margin-top:auto;padding:10px;border-top:1px solid var(--line);font-size:12px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between;gap:6px;" hidden></div>
-  <div class="nav-foot">每 15 秒自动刷新</div>
+  <div class="nav-foot"><label class="lang-switch" title="Language / 语言"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9s1.3-6.3 3.8-9Z"/></svg><select id="langSelect" aria-label="Language" onchange="setUiLang(this.value)">__LANG_OPTIONS__</select></label><div>每 15 秒自动刷新</div></div>
 </aside>
 
 <main class="main">
@@ -7168,7 +7306,13 @@ def index():
 <script>
 // ---------- UI helpers ----------
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function fmtNum(n) { n = Number(n) || 0; return n >= 10000 ? (n / 10000).toFixed(n >= 100000 ? 0 : 1) + '万' : n.toLocaleString(); }
+const UI_LANG = '__UI_LANG__';
+function setUiLang(lang) { location.href = '/?lang=' + encodeURIComponent(lang) + location.hash; }
+function fmtNum(n) {
+  n = Number(n) || 0;
+  if (UI_LANG.startsWith('zh')) return n >= 10000 ? (n / 10000).toFixed(n >= 100000 ? 0 : 1) + '万' : n.toLocaleString();
+  return n >= 10000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k' : n.toLocaleString();
+}
 function fmtDt(s) { return (s || '').replace('T', ' ').slice(0, 16); }
 function relDay(s) {
   if (!s) return '';
@@ -7197,7 +7341,7 @@ function showInfo(msg) {
 window.alert = function (m) {
   const s = String(m ?? '');
   if (s.length > 140 || s.includes('\n\n')) { showInfo(s); return; }
-  toast(s, /失败|错误|无法|请先|请输入|请至少|请进入|error|fail|invalid/i.test(s) ? 'error' : (/已|成功/.test(s) ? 'success' : 'info'));
+  toast(s, /失败|错误|无法|请先|请输入|请至少|请进入|error|fail|invalid|could not|cannot|unable|not found|missing|timed out|first\b/i.test(s) ? 'error' : (/已|成功|saved|added|updated|deleted|removed|created|finished|synced|sent|copied|moved|replaced|reset|connected|enabled|paused|resumed|cleared|refreshed|linked/i.test(s) ? 'success' : 'info'));
 };
 
 // ---------- pagination ----------
@@ -10754,5 +10898,5 @@ async function deleteUser(userId) {
 })();
 </script>
 </body>
-</html>""".replace("__APP_BUILD__", APP_BUILD)
+</html>"""
 
