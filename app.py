@@ -296,6 +296,8 @@ def init_db():
             conn.execute("ALTER TABLE posts ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
         if "buffer_post_id" not in cols:
             conn.execute("ALTER TABLE posts ADD COLUMN buffer_post_id TEXT")
+        if "attempt_at" not in cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN attempt_at TEXT")
 
         if "platform" not in cols:
             conn.execute("ALTER TABLE posts ADD COLUMN platform TEXT")
@@ -336,7 +338,7 @@ def init_db():
             )
             """
         )
-        conn.execute("UPDATE posts SET status = 'pending' WHERE status = 'running'")
+        conn.execute("UPDATE posts SET status = 'uncertain', error_msg = '待核对：服务重启时正在发送' WHERE status = 'running'")
         now_seed = datetime.now(TZ).isoformat(timespec="seconds")
         for gname in ("默认队列", "爆款重发"):
             conn.execute("INSERT OR IGNORE INTO queue_groups (name, created_at) VALUES (?, ?)", (gname, now_seed))
@@ -976,7 +978,7 @@ def known_account_names() -> list:
 
 def normalize_account_case():
     """Analytics rows imported from different sources spell the same handle differently
-    (1069Group vs 1069group). Rewrite them to the configured spelling."""
+    (e.g. MyBrand vs mybrand). Rewrite them to the configured spelling."""
     names = known_account_names()
     lower = {}
     for n in names:
@@ -1210,12 +1212,13 @@ def buffer_graphql(query: str, variables: Optional[dict] = None, api_key: Option
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_txt = e.read().decode("utf-8", errors="ignore")[:300]
-        raise RuntimeError(f"Buffer API HTTP {e.code}: {err_txt}")
+        cls = BufferUncertain if e.code >= 500 else BufferRejected
+        raise cls(f"Buffer API HTTP {e.code}: {err_txt}")
     except Exception as e:
-        raise RuntimeError(f"Buffer API 请求失败: {e}")
+        raise BufferUncertain(f"Buffer API 请求失败: {e}")
     if body.get("errors"):
         msg = "; ".join(err.get("message", str(err)) for err in body["errors"])
-        raise RuntimeError(f"Buffer GraphQL 错误: {msg}")
+        raise BufferRejected(f"Buffer GraphQL 错误: {msg}")
     return body.get("data") or {}
 
 
@@ -1241,6 +1244,15 @@ class PublishResult:
 
 class PublishConfigurationError(RuntimeError):
     pass
+
+
+class BufferUncertain(RuntimeError):
+    """The request may or may not have reached Buffer (timeout, dropped connection, 5xx).
+    The post is then parked as 'uncertain' and reconciled against Buffer; it is never blindly resent."""
+
+
+class BufferRejected(RuntimeError):
+    """Buffer answered and refused or failed the request, so no post was created. Safe to retry."""
 
 
 def publishing_platform(account: str) -> Optional[str]:
@@ -1314,13 +1326,79 @@ def publish_buffer_post(
     response = data.get("createPost") or {}
     remote_id = (response.get("post") or {}).get("id")
     if not remote_id:
-        raise RuntimeError(response.get("message") or "Buffer 未返回发布记录 ID")
+        raise BufferRejected(response.get("message") or "Buffer 未返回发布记录 ID")
     return PublishResult(remote_id)
 
 
 def publish_bluesky_post(config: dict, content: str, image_path: Optional[str]) -> PublishResult:
     result = bsky_publish_sync(config, content, image_path)
     return PublishResult(result["uri"], result.get("web_url"))
+
+
+RECENT_BUFFER_POSTS_QUERY = """
+query RecentPosts($orgId: OrganizationId!, $channelIds: [ChannelId!]) {
+  posts(first: 50, input: { organizationId: $orgId, filter: { status: [draft, scheduled, sending, sent], channelIds: $channelIds } }) {
+    edges { node { id text dueAt } }
+  }
+}
+"""
+RECONCILE_GRACE = timedelta(minutes=10)
+
+
+def reconcile_uncertain_posts() -> dict:
+    """For posts whose send result is unknown: look for the post in Buffer.
+    Found -> mark sent with Buffer's id. Not found after the grace period -> pending again (safe, nothing was created).
+    Anything else (Buffer unreachable, no key, no channel) -> stays uncertain and is checked next run."""
+    result = {"found": 0, "requeued": 0, "waiting": 0}
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, account, content, attempt_at FROM posts WHERE status = 'uncertain'").fetchall()
+    now = datetime.now(TZ)
+    for r in rows:
+        account = safe_account_name(r["account"])
+        cfg = get_buffer_settings(account)
+        channel_id = cfg["channel_map"].get(account)
+        if not cfg["api_key"] or not cfg.get("org_id") or not channel_id:
+            result["waiting"] += 1
+            continue
+        try:
+            data = buffer_graphql(RECENT_BUFFER_POSTS_QUERY, {"orgId": cfg["org_id"], "channelIds": [channel_id]}, cfg["api_key"])
+        except Exception as exc:
+            with get_db() as conn:
+                conn.execute("UPDATE posts SET error_msg = ? WHERE id = ?", (f"待核对：查询 Buffer 失败，稍后重试 ({str(exc)[:160]})", r["id"]))
+            result["waiting"] += 1
+            continue
+        attempt = parse_iso(r["attempt_at"]) if r["attempt_at"] else None
+        want = _clean_text(r["content"] or "")
+        match = None
+        for e in (data.get("posts") or {}).get("edges") or []:
+            node = e.get("node") or {}
+            due = parse_iso(node.get("dueAt")) if node.get("dueAt") else None
+            # our createPost sets dueAt to attempt + 30 s, so a match must be close to that time
+            if _clean_text(node.get("text") or "") == want and attempt and due and abs((due - (attempt + timedelta(seconds=30))).total_seconds()) < 600:
+                match = node
+                break
+        if match:
+            stamp = now.isoformat(timespec="seconds")
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE posts SET status = 'sent', sent_at = ?, buffer_post_id = ?, remote_post_id = ?, error_msg = '已核对：在 Buffer 中找到' WHERE id = ?",
+                    (stamp, match["id"], match["id"], r["id"]),
+                )
+            result["found"] += 1
+        elif attempt is None or now - attempt >= RECONCILE_GRACE:
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE posts SET status = 'pending', scheduled_at = ?, error_msg = '已核对：Buffer 中没有找到，重新发送' WHERE id = ?",
+                    (now.isoformat(timespec="seconds"), r["id"]),
+                )
+            result["requeued"] += 1
+        else:
+            result["waiting"] += 1
+    return result
+
+
+async def reconcile_buffer_job():
+    await asyncio.to_thread(reconcile_uncertain_posts)
 
 
 async def publish_post_by_id(post_id: int):
@@ -1340,9 +1418,9 @@ async def publish_post_by_id(post_id: int):
         platform = row["platform"] or configured_platform
         with get_db() as conn:
             claimed = conn.execute(
-                """UPDATE posts SET status = 'running', error_msg = NULL, platform = ?, connector = ?
+                """UPDATE posts SET status = 'running', error_msg = NULL, platform = ?, connector = ?, attempt_at = ?
                    WHERE id = ? AND status IN ('pending', 'failed')""",
-                (platform, connector, post_id),
+                (platform, connector, datetime.now(TZ).isoformat(timespec="seconds"), post_id),
             ).rowcount
             if not claimed:
                 return
@@ -1358,6 +1436,11 @@ async def publish_post_by_id(post_id: int):
                 if configured_platform and platform != configured_platform:
                     raise PublishConfigurationError(f"账号 [{account}] 的平台已更改，请重新排期")
                 result = await asyncio.to_thread(publish_buffer_post, buffer_cfg, account, platform, content, image_path, post_id)
+        except BufferUncertain as exc:
+            with get_db() as conn:
+                conn.execute("UPDATE posts SET status = 'uncertain', error_msg = ? WHERE id = ?",
+                             (f"待核对：发送结果未知，将在 Buffer 中查找后再决定 ({str(exc)[:200]})", post_id))
+            return
         except Exception as exc:
             error = str(exc)[:500]
             blocked = isinstance(exc, PublishConfigurationError) or (
@@ -1905,10 +1988,13 @@ async def check_due_posts():
     now_iso = datetime.now(TZ).isoformat(timespec="seconds")
     with get_db() as conn:
         due = conn.execute(
-            "SELECT id FROM posts WHERE status = 'pending' AND scheduled_at <= ? ORDER BY scheduled_at ASC",
+            "SELECT id, account FROM posts WHERE status = 'pending' AND scheduled_at <= ? ORDER BY scheduled_at ASC",
             (now_iso,),
         ).fetchall()
+    paused = paused_accounts()
     for r in due:
+        if paused and (r["account"] or "").strip().lower() in paused:
+            continue
         await publish_post_by_id(r["id"])
 
 
@@ -1963,6 +2049,7 @@ async def lifespan(app: FastAPI):
         print(f"[startup maintenance] {exc}")
     # weekly_slots disabled
     scheduler.add_job(check_due_posts, "interval", seconds=30, id="check_due", replace_existing=True)
+    scheduler.add_job(reconcile_buffer_job, "interval", minutes=2, id="reconcile_buffer", replace_existing=True, max_instances=1, coalesce=True)
     scheduler.add_job(daily_maintenance, "cron", hour=4, minute=10, id="daily_backup", replace_existing=True)
     scheduler.add_job(periodic_maintenance, "interval", minutes=30, id="normalize_accounts", replace_existing=True)
     scheduler.start()
@@ -3182,7 +3269,7 @@ def analytics_heatmap(account: str = "", days: int = 90):
 @app.get("/api/schedule/week")
 def schedule_week(days: int = 7):
     now = datetime.now(TZ)
-    end = now + timedelta(days=max(1, min(days, 14)))
+    end = now + timedelta(days=max(1, min(days, 31)))
     events = []
     with get_db() as conn:
         for p in conn.execute(
@@ -3217,7 +3304,7 @@ def schedule_week(days: int = 7):
                 break
             t, guard = nt, guard + 1
     events.sort(key=lambda e: e["at"])
-    return {"now": now.isoformat(timespec="seconds"), "days": [(now.date() + timedelta(days=i)).isoformat() for i in range(max(1, min(days, 14)))],
+    return {"now": now.isoformat(timespec="seconds"), "days": [(now.date() + timedelta(days=i)).isoformat() for i in range(max(1, min(days, 31)))],
             "accounts": known_account_names(), "events": events}
 
 
@@ -4326,6 +4413,19 @@ def ai_plan(payload: dict = Body(...)):
     cands += fresh
     if not cands:
         raise HTTPException(status_code=400, detail="没有可用的素材：以前发过的都在冷却期内，取料文件夹里也没有新素材")
+    # ---- material score (0-100): avg views 60%, engagement rate 30%, time since last send 10%.
+    # Fresh media never posted before gets a neutral 50 so it can still be explored.
+    hist = [c for c in cands if not c.get("fresh")]
+    max_av = max([c["avg_views"] for c in hist] or [0]) or 1
+    max_er = max([c["engagement_rate"] for c in hist] or [0]) or 1
+    for c in cands:
+        if c.get("fresh"):
+            c["score"] = 50.0
+            continue
+        days_since = (now - last_media[c["sha"]]).days if last_media.get(c["sha"]) else media_cool
+        recency = min(days_since / max(media_cool * 2, 1), 1.0)
+        c["score"] = round(100 * (0.6 * c["avg_views"] / max_av + 0.3 * c["engagement_rate"] / max_er + 0.1 * recency), 1)
+    cands.sort(key=lambda c: -c["score"])
 
     # ---- caption candidates (respect caption cooldown) ----
     cool = get_caption_cooldown_days()
@@ -4392,6 +4492,14 @@ def ai_plan(payload: dict = Body(...)):
     )
     cap_by_id = {c["id"]: c for c in caps}
     out, used_media, used_caps, warnings = [], set(), set(), []
+    # daily cap counts posts already pending for this account, so the cap covers the whole queue
+    day_count, placed = {}, []  # placed: (datetime, caption category) for items accepted so far
+    for r in pending:
+        pt = parse_iso(r["scheduled_at"])
+        if pt:
+            day_count[pt.astimezone(TZ).date()] = day_count.get(pt.astimezone(TZ).date(), 0) + 1
+    ITEM_GAP = timedelta(minutes=60)       # any two posts from this account at least 60 min apart
+    CAT_GAP = timedelta(hours=3)           # same caption category at least 3 h apart
     for it in result.get("items") or []:
         if not isinstance(it, dict):
             continue
@@ -4411,6 +4519,16 @@ def ai_plan(payload: dict = Body(...)):
             cid = int(cid)
         except (TypeError, ValueError):
             cid = -1
+        if day_count.get(t.date(), 0) >= per_day:
+            warnings.append(f"{t.strftime('%m-%d %H:%M')} 超过每天 {per_day} 条上限，已跳过")
+            continue
+        if any(abs(t - pt) < ITEM_GAP for pt, _ in placed):
+            warnings.append(f"{t.strftime('%m-%d %H:%M')} 与已排的发帖间隔不足 60 分钟，已跳过")
+            continue
+        cat_pre = cap_by_id[cid]["category"] if cid in cap_by_id and cid not in used_caps else ""
+        if cat_pre and any(pc == cat_pre and abs(t - pt) < CAT_GAP for pt, pc in placed):
+            warnings.append(f"{t.strftime('%m-%d %H:%M')} 同类文案间隔不足 3 小时，已跳过")
+            continue
         if cid in cap_by_id and cid not in used_caps:
             caption, used_caps = cap_by_id[cid]["text"], used_caps | {cid}
             cap_src = "文案库"
@@ -4422,15 +4540,17 @@ def ai_plan(payload: dict = Body(...)):
             if spare:
                 used_caps = used_caps | {spare["id"]}
         used_media.add(mid)
+        day_count[t.date()] = day_count.get(t.date(), 0) + 1
+        placed.append((t, cap_by_id[cid]["category"] if cid in cap_by_id and cap_src == "文案库" else ""))
         c = cands[mid]
         out.append({"at": t.isoformat(timespec="minutes"), "sha": c["sha"], "file_name": c["file_name"],
-                    "avg_views": c["avg_views"], "engagement_rate": c["engagement_rate"], "last_sent": c["last_sent"], "fresh": bool(c.get("fresh")),
+                    "avg_views": c["avg_views"], "engagement_rate": c["engagement_rate"], "last_sent": c["last_sent"], "fresh": bool(c.get("fresh")), "score": c["score"],
                     "content": caption, "caption_source": cap_src, "reason": str(it.get("reason") or "")[:200]})
     out.sort(key=lambda x: x["at"])
     if not out:
         raise HTTPException(status_code=502, detail="AI 没有给出可用的排期，请重试")
     return {"summary": str(result.get("summary") or ""), "best_times": [str(x) for x in (result.get("best_times") or [])][:6],
-            "items": out, "media_pool": len(cands), "caption_pool": len(caps)}
+            "items": out, "media_pool": len(cands), "caption_pool": len(caps), "warnings": warnings[:30]}
 
 
 @app.post("/api/ai/plan/apply")
@@ -5101,6 +5221,86 @@ async def send_now(post_id: int, background_tasks: BackgroundTasks):
     return {"status": "queued"}
 
 
+EDITABLE_STATUSES = ("pending", "failed")
+
+
+def paused_accounts() -> set:
+    """Accounts whose automatic queue sending is paused (stored in settings as a JSON list)."""
+    try:
+        return {str(x).strip().lower() for x in json.loads(get_setting("queue_paused_accounts", "[]") or "[]")}
+    except (ValueError, TypeError):
+        return set()
+
+
+@app.get("/api/queue-pause")
+def get_queue_pause():
+    try:
+        names = json.loads(get_setting("queue_paused_accounts", "[]") or "[]")
+    except (ValueError, TypeError):
+        names = []
+    return {"accounts": sorted(str(x) for x in names if str(x).strip())}
+
+
+@app.put("/api/queue-pause")
+def put_queue_pause(payload: dict = Body(...)):
+    accounts = sorted({str(a).strip() for a in (payload.get("accounts") or []) if str(a).strip()})
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('queue_paused_accounts', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(accounts, ensure_ascii=False),),
+        )
+    return {"accounts": accounts}
+
+
+@app.patch("/api/posts/{post_id}")
+def edit_post(post_id: int, payload: dict = Body(...)):
+    with get_db() as conn:
+        row = conn.execute("SELECT status FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到该推文")
+        if row["status"] not in EDITABLE_STATUSES:
+            raise HTTPException(status_code=409, detail="只能修改待发或失败的推文")
+        sets, vals = [], []
+        if "scheduled_at" in payload:
+            t = parse_iso(payload.get("scheduled_at"))
+            if not t:
+                raise HTTPException(status_code=400, detail="发送时间无效")
+            sets.append("scheduled_at = ?")
+            vals.append(t.isoformat(timespec="seconds"))
+        if "content" in payload:
+            sets.append("content = ?")
+            vals.append(_clean_text(str(payload.get("content") or "")))
+        if not sets:
+            raise HTTPException(status_code=400, detail="没有可修改的内容")
+        conn.execute(f"UPDATE posts SET {', '.join(sets)} WHERE id = ?", (*vals, post_id))
+    return {"status": "ok"}
+
+
+@app.post("/api/posts/batch-reschedule")
+def batch_reschedule(payload: dict = Body(...)):
+    """Spread the given posts from `start`, `interval_minutes` apart, keeping their current order.
+    Only pending or failed posts are moved; others are skipped."""
+    try:
+        ids = list(dict.fromkeys(int(x) for x in (payload.get("ids") or [])))
+        step = int(payload.get("interval_minutes") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="参数无效")
+    start = parse_iso(payload.get("start"))
+    if not ids or not start or step < 0 or len(ids) > 1000:
+        raise HTTPException(status_code=400, detail="参数无效（需要选择开始时间，间隔不能为负，最多 1000 条）")
+    with get_db() as conn:
+        rows = conn.execute(
+            f"SELECT id, status, scheduled_at FROM posts WHERE id IN ({','.join('?' * len(ids))})", ids,
+        ).fetchall()
+        by_id = {r["id"]: r for r in rows}
+        editable = [i for i in ids if i in by_id and by_id[i]["status"] in EDITABLE_STATUSES]
+        editable.sort(key=lambda i: (parse_iso(by_id[i]["scheduled_at"]) or start, i))
+        for n, pid in enumerate(editable):
+            t = start + timedelta(minutes=step * n)
+            conn.execute("UPDATE posts SET scheduled_at = ? WHERE id = ?", (t.isoformat(timespec="seconds"), pid))
+    return {"updated": len(editable), "skipped": len(ids) - len(editable)}
+
+
 @app.delete("/api/posts-sent")
 def clear_sent_now():
     removed = cleanup_sent_posts(0)
@@ -5745,6 +5945,141 @@ def tg_run_rule(rule_id: int, manual: bool = False) -> str:
     return status
 
 
+TG_ALERT_CONFIG_KEY = "tg_alert_config"
+TG_ALERT_STATE_KEY = "tg_alert_state"
+LOW_STOCK_DAYS = 3
+
+
+def _tg_alert_config() -> dict:
+    try:
+        cfg = json.loads(get_setting(TG_ALERT_CONFIG_KEY, "{}") or "{}")
+    except (ValueError, TypeError):
+        cfg = {}
+    return {"enabled": bool(cfg.get("enabled", True)), "chat_id": str(cfg.get("chat_id") or "")}
+
+
+def _tg_alert_state() -> dict:
+    try:
+        return json.loads(get_setting(TG_ALERT_STATE_KEY, "{}") or "{}")
+    except (ValueError, TypeError):
+        return {}
+
+
+def _save_json_setting(key: str, value) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+
+
+def _tg_alert_target() -> Optional[str]:
+    cfg = _tg_alert_config()
+    if not cfg["enabled"] or not get_setting("tg_bot_token", ""):
+        return None
+    if cfg["chat_id"]:
+        return cfg["chat_id"]
+    chats = _tg_chats()
+    return str(chats[0]["chat_id"]) if chats else None
+
+
+def tg_alert_check() -> dict:
+    """Send Telegram alerts for: a post that failed for good, a Buffer channel that got disconnected,
+    and a watch rule whose material is about to run out. Each alert is sent once; the state is kept in settings."""
+    target = _tg_alert_target()
+    if target is None:
+        return {"sent": 0, "reason": "未开启或没有可用的 Telegram 聊天"}
+    state = _tg_alert_state()
+    sent = []
+    failed_items = []
+    # 1) final failures (status failed). The first run only sets the starting point, so old failures are not re-announced.
+    with get_db() as conn:
+        if "last_failed_id" not in state:
+            top = conn.execute("SELECT COALESCE(MAX(id), 0) m FROM posts WHERE status = 'failed'").fetchone()["m"]
+            state["last_failed_id"] = int(top or 0)
+        new_failed = conn.execute(
+            "SELECT id, account, file_name, error_msg FROM posts WHERE status = 'failed' AND id > ? ORDER BY id",
+            (int(state["last_failed_id"]),),
+        ).fetchall()
+    for r in new_failed:
+        failed_items.append((r["id"], f"❌ 推文发送失败（#{r['id']}，{r['account']}）：{(r['file_name'] or '纯文字')}\n{(r['error_msg'] or '')[:300]}"))
+    # 2) Buffer channel disconnected (one alert per account until it reconnects)
+    try:
+        bcfg = get_buffer_settings()
+        channels, _errors = fetch_channels_live(force=False)
+        for acc, cid in (bcfg.get("channel_map") or {}).items():
+            ch = channels.get(cid) or {}
+            key = f"disc:{acc}"
+            if ch.get("isDisconnected") and not state.get(key):
+                sent.append((key, f"⚠️ 账号 {acc} 的 Buffer 频道已断开连接，自动发送会失败，请在 Buffer 里重新连接。"))
+            elif not ch.get("isDisconnected") and state.get(key):
+                state.pop(key, None)
+    except Exception as exc:
+        print(f"[tg alert] channel check failed: {exc}")
+    # 3) watch rules running low on material (one alert until it recovers)
+    with get_db() as conn:
+        rules = conn.execute("SELECT * FROM watch_rules WHERE enabled = 1").fetchall()
+    for rule in rules:
+        try:
+            days = (rule_stock(rule) or {}).get("days_left")
+        except Exception:
+            continue
+        key = f"low:{rule['id']}"
+        if days is not None and days < LOW_STOCK_DAYS and not state.get(key):
+            sent.append((key, f"📉 素材快用完了：{rule['account']}（{(rule['nas_folder'] or '').split('/')[-1]}），约还剩 {days} 天，请补充新素材。"))
+        elif days is not None and days >= LOW_STOCK_DAYS and state.get(key):
+            state.pop(key, None)
+    # send; the failure watermark only moves past alerts that were actually delivered
+    delivered = []
+    for key, text in sent:
+        try:
+            _tg_call("sendMessage", {"chat_id": target, "text": text}, timeout=20)
+            state[key] = 1
+            delivered.append(key)
+        except Exception as exc:
+            print(f"[tg alert] send failed: {exc}")
+            break
+    for fid, text in failed_items:
+        try:
+            _tg_call("sendMessage", {"chat_id": target, "text": text}, timeout=20)
+            state["last_failed_id"] = fid
+            delivered.append(f"failed:{fid}")
+        except Exception as exc:
+            print(f"[tg alert] send failed: {exc}")
+            break
+    _save_json_setting(TG_ALERT_STATE_KEY, state)
+    return {"sent": len(delivered), "pending": max(0, len(sent) + len(failed_items) - len(delivered))}
+
+
+async def tg_alert_job():
+    await asyncio.to_thread(tg_alert_check)
+
+
+@app.get("/api/tg-alerts")
+def get_tg_alerts():
+    cfg = _tg_alert_config()
+    return {**cfg, "target": _tg_alert_target(), "chats": [{"chat_id": c["chat_id"], "name": c.get("name", "")} for c in _tg_chats()]}
+
+
+@app.put("/api/tg-alerts")
+def put_tg_alerts(payload: dict = Body(...)):
+    cfg = {"enabled": bool(payload.get("enabled", True)), "chat_id": str(payload.get("chat_id") or "")}
+    _save_json_setting(TG_ALERT_CONFIG_KEY, cfg)
+    return get_tg_alerts()
+
+
+@app.post("/api/tg-alerts/test")
+def test_tg_alerts():
+    target = _tg_alert_target()
+    if target is None:
+        raise HTTPException(status_code=400, detail="没有可用的 Telegram 聊天，或提醒已关闭")
+    try:
+        _tg_call("sendMessage", {"chat_id": target, "text": "✅ AutoSocial 提醒测试：发送失败、频道断开、素材不足时会在这里通知。"}, timeout=20)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"发送失败：{exc}")
+    return {"status": "ok"}
+
+
 def tg_check_rules():
     now_s = datetime.now(TZ).isoformat(timespec="seconds")
     with get_db() as conn:
@@ -5759,6 +6094,7 @@ def tg_check_rules():
 
 try:
     scheduler.add_job(tg_check_rules, "interval", seconds=30, id="tg_rules", replace_existing=True, max_instances=1, coalesce=True)
+    scheduler.add_job(tg_alert_job, "interval", minutes=5, id="tg_alerts", replace_existing=True, max_instances=1, coalesce=True)
 except Exception as exc:
     print(f"[tg] schedule failed: {exc}")
 
@@ -6202,6 +6538,14 @@ def _index_source() -> str:
   .acc-active .switch { margin-left:0; }
   .acc-active input[type=time] { padding:3px 6px; font-size:12.5px; width:112px; }
   .active-info { display:inline-block; padding:7px 10px; border:1px solid var(--line); border-radius:var(--r-sm); background:var(--line2); color:var(--text2); font-size:13px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:var(--r-sm); overflow:hidden; background:#fff; }
+  .seg button { border:0; background:transparent; padding:4px 12px; font-size:12.5px; color:var(--text2); cursor:pointer; border-radius:0; }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--accent); color:#fff; }
+  .cal .h small { display:block; font-weight:400; color:var(--muted); font-size:10.5px; }
+  .cal .cell.m { min-height:34px; align-items:center; justify-content:center; padding:3px; }
+  .cal .mcount { display:inline-block; min-width:20px; text-align:center; padding:0 5px; border-radius:6px; background:var(--accent); color:#fff; font-size:11.5px; font-weight:600; cursor:default; }
+  .cal .cell.m.empty-day { background:transparent; }
   .qfilter-card { position:sticky; top:58px; z-index:6; }
   .batchbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; margin-bottom:10px; background:var(--line2); border-radius:10px; font-size:13px; }
   .batchbar .sep { width:1px; height:20px; background:var(--line); }
@@ -6364,6 +6708,8 @@ def _index_source() -> str:
   <button type="button" class="nav-item" id="nav-history" onclick="switchTab('history')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>历史记录</button>
   <button type="button" class="nav-item" id="nav-accounts" onclick="switchTab('accounts')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg></span>账号实况<span class="nbadge" id="navBadgeAccounts" hidden></span></button>
   <button type="button" class="nav-item" id="nav-analytics" onclick="switchTab('analytics')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M6 16v-5M11 16V5M16 16v-8"/></svg></span>数据分析</button>
+  <div class="nav-group" id="navGroup-ai">AI</div>
+  <button type="button" class="nav-item" id="nav-ai" onclick="switchTab('ai')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/></svg></span>AI 工具</button>
   <div class="nav-group" id="navGroup-system">系统</div>
   <button type="button" class="nav-item" id="nav-account-mgr" onclick="switchTab('account-mgr')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14.5 8.5l2 2"/></svg></span>账号管理</button>
   <button type="button" class="nav-item" id="nav-settings" onclick="switchTab('settings')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></span>设置</button>
@@ -6625,31 +6971,7 @@ def _index_source() -> str:
         </div>
       </form>
     </details>
-    <div class="card" id="aiGenCard">
-      <div class="card-h"><h3>✨ AI 批量生成文案</h3><span class="sub">一次生成多条候选，勾选满意的加入文案库。需先在「设置」里配置 AI</span></div>
-      <form onsubmit="generateTextDrafts(event)">
-        <textarea name="topic" id="aiTopic" placeholder="写主题、语气和要求，例如：周末约玩的邀请文案，轻松幽默，中文，每条带一个 emoji，结尾放 https://example.com" aria-label="AI 写作要求" maxlength="2000" required></textarea>
-        <div class="row" style="justify-content:space-between;">
-          <label class="inline" title="把所选分类里浏览量最高的几条文案作为风格参考发给 AI"><input type="checkbox" id="aiUseExamples" checked> 参考文案库里表现最好的文案风格</label>
-          <span class="inline">
-            <label class="inline">生成 <input name="count" type="number" value="8" min="1" max="20" required style="width:64px;"> 条</label>
-            <button type="submit" id="aiGenBtn">一键生成</button>
-          </span>
-        </div>
-      </form>
-      <p id="draftGenerationStatus" class="muted" role="status"></p>
-      <div id="aiCandWrap" hidden>
-        <div class="filters" style="margin-top:6px;">
-          <label class="inline"><input type="checkbox" id="aiCandAll" onchange="toggleAllCandidates(this.checked)"> 全选</label>
-          <span class="muted" id="aiCandCount"></span>
-          <span style="flex:1"></span>
-          <label class="inline">存入文案分类 <select id="draftCategory"><option value="">未分类</option></select></label>
-          <button type="button" id="aiCandSaveBtn" onclick="saveSelectedCandidates()" disabled>加入文案库</button>
-          <button type="button" class="ghost sm" onclick="clearCandidates()">清空候选</button>
-        </div>
-        <div id="aiCandidates" class="cand-grid"></div>
-      </div>
-    </div>
+    
     <div class="card">
       <div class="card-h"><h3>文案列表</h3><span class="sub">相同文案的历史推文归为同一素材，指标为累计值</span>
         <div class="actions">
@@ -6709,7 +7031,7 @@ def _index_source() -> str:
   <!-- ============ 发送队列 ============ -->
   <section id="tabQueue" class="page" hidden>
     <div class="card qfilter-card">
-      <div class="card-h"><h3>筛选</h3><span class="sub">同时作用于下方的 7 天排期和队列列表</span></div>
+      <div class="card-h"><h3>筛选</h3><span class="sub">同时作用于下方的发布日历和队列列表</span></div>
       <div class="side-tabs" id="queueGroupTabs"></div>
       <div class="filters" style="margin-bottom:0;">
         <input type="text" id="qFilterKw" class="grow" oninput="renderPostsTable();renderCalendar()" placeholder="搜索文案 / 文件名 / 指纹 / 报错">
@@ -6753,14 +7075,17 @@ def _index_source() -> str:
       </div>
     </div>
     <div class="card">
-      <div class="card-h"><h3>未来 7 天排期</h3><span class="sub" id="calSub"></span>
-        <div class="actions"><span class="cal" style="display:inline-flex;gap:8px;"><span class="chip post">08:00</span> 已排期的推文 <span class="chip ai">08:00</span> AI 排期 <span class="chip rule">08:00</span> 预计自动取料</span></div></div>
+      <div class="card-h"><h3>发布日历</h3><span class="sub" id="calSub"></span>
+        <div class="actions"><span class="seg" role="group" aria-label="日历视图"><button type="button" id="calWeek" class="on" onclick="setCalView('week')">周</button><button type="button" id="calMonth" onclick="setCalView('month')">月</button></span>
+        <span class="cal" style="display:inline-flex;gap:8px;" id="calLegend"><span class="chip post">08:00</span> 已排期的推文 <span class="chip ai">08:00</span> AI 排期 <span class="chip rule">08:00</span> 预计自动取料</span></div></div>
       <div class="cal" id="calGrid"><div class="muted">加载中…</div></div>
     </div>
     <div class="card">
       <div class="card-h"><h3>发送队列</h3><span id="qQuickStats" class="sub"></span>
         <div class="actions">
           <button type="button" class="ghost sm" onclick="addQueueGroup()">+ 新建队列分组</button>
+          <button type="button" class="ghost sm" onclick="openBatchResched()">批量改期</button>
+          <button type="button" class="ghost sm" id="qPauseBtn" onclick="toggleQueuePause()" hidden>暂停该账号队列</button>
           <button type="button" class="ghost sm" onclick="clearSentNow()">清理已发记录</button>
           <button type="button" class="sec sm" onclick="loadPosts()">刷新</button>
         </div>
@@ -6836,30 +7161,7 @@ def _index_source() -> str:
       <div class="tbl-wrap"><table class="heat" id="hmTable"></table></div>
       <div class="muted" style="font-size:12px;margin-top:6px;">按推文发出的时间（服务器时区）统计。颜色越深效果越好，格子里的小数字是样本条数，样本少于 3 条的格子仅供参考。</div>
     </div>
-    <div class="card" id="aiPlanCard">
-      <div class="card-h"><h3>✨ AI 智能排期</h3><span class="sub">AI 分析这个账号表现最好的素材和时段，生成一份新排期，你确认后才加入队列</span></div>
-      <div class="row" style="gap:10px;align-items:flex-end;">
-        <label class="field"><span class="lbl">账号</span><select id="apAccount"></select></label>
-        <label class="field"><span class="lbl">排未来几天</span><select id="apDays"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>7</option></select></label>
-        <label class="field"><span class="lbl">每天几条</span><input type="number" id="apPerDay" value="4" min="1" max="20" style="width:80px;"></label>
-        <label class="field"><span class="lbl">文案从哪个分类选</span><select id="apCategory"></select></label>
-        <label class="field" title="这个账号最近这么多天发过的素材不会再选"><span class="lbl">素材冷却（天）</span><input type="number" id="apMediaCool" value="14" min="0" max="365" style="width:80px;"></label>
-        <button type="button" id="apBtn" onclick="runAiPlan()">AI 分析并生成排期</button>
-      </div>
-      <p id="apStatus" class="muted" style="margin:8px 0 0;"></p>
-      <div id="apResult" hidden>
-        <div id="apSummary" class="ap-summary"></div>
-        <div class="tbl-wrap"><table class="tbl"><thead><tr><th style="width:28px;"><input type="checkbox" id="apAll" checked onchange="apToggleAll(this.checked)"></th><th style="width:190px;">发送时间</th><th>素材</th><th>文案（可修改）</th><th>AI 理由</th></tr></thead><tbody id="apRows"></tbody></table></div>
-        <div class="row" style="margin-top:10px;gap:10px;align-items:center;">
-          <label class="inline">放入队列分组 <select id="apGroup"></select></label>
-          <label class="inline" title="勾选后，这些 AI 排期发完之前，这个账号的自动取料会暂停；发完后自动恢复"><input type="checkbox" id="apTakeover" checked> AI 接管（排期期间暂停自动取料）</label>
-          <label class="inline" title="每条在设定时间后随机延迟 0～N 分钟，显得更自然">随机延迟 <input type="number" id="apJitter" value="5" min="0" max="60" style="width:60px;"> 分钟</label>
-          <span class="grow"></span>
-          <button type="button" class="sec" onclick="runAiPlan()">重新生成</button>
-          <button type="button" id="apApplyBtn" onclick="applyAiPlan()">加入队列</button>
-        </div>
-      </div>
-    </div>
+    
     <div class="card">
       <div class="card-h"><h3>素材表现排行</h3>
         <div class="actions">
@@ -6993,7 +7295,56 @@ def _index_source() -> str:
 
   </section>
 
-  <section id="tabSettings" class="page" hidden>
+  <section id="tabAiMenu" class="page" hidden>
+    <div class="card" id="aiPlanCard">
+      <div class="card-h"><h3>✨ AI 智能排期</h3><span class="sub">AI 分析这个账号表现最好的素材和时段，生成一份新排期，你确认后才加入队列</span></div>
+      <div class="row" style="gap:10px;align-items:flex-end;">
+        <label class="field"><span class="lbl">账号</span><select id="apAccount"></select></label>
+        <label class="field"><span class="lbl">排未来几天</span><select id="apDays"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>7</option></select></label>
+        <label class="field"><span class="lbl">每天几条</span><input type="number" id="apPerDay" value="4" min="1" max="20" style="width:80px;"></label>
+        <label class="field"><span class="lbl">文案从哪个分类选</span><select id="apCategory"></select></label>
+        <label class="field" title="这个账号最近这么多天发过的素材不会再选"><span class="lbl">素材冷却（天）</span><input type="number" id="apMediaCool" value="14" min="0" max="365" style="width:80px;"></label>
+        <button type="button" id="apBtn" onclick="runAiPlan()">AI 分析并生成排期</button>
+      </div>
+      <p id="apStatus" class="muted" style="margin:8px 0 0;"></p>
+      <div id="apResult" hidden>
+        <div id="apSummary" class="ap-summary"></div>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th style="width:28px;"><input type="checkbox" id="apAll" checked onchange="apToggleAll(this.checked)"></th><th style="width:190px;">发送时间</th><th>素材</th><th>文案（可修改）</th><th>AI 理由</th></tr></thead><tbody id="apRows"></tbody></table></div>
+        <div class="row" style="margin-top:10px;gap:10px;align-items:center;">
+          <label class="inline">放入队列分组 <select id="apGroup"></select></label>
+          <label class="inline" title="勾选后，这些 AI 排期发完之前，这个账号的自动取料会暂停；发完后自动恢复"><input type="checkbox" id="apTakeover" checked> AI 接管（排期期间暂停自动取料）</label>
+          <label class="inline" title="每条在设定时间后随机延迟 0～N 分钟，显得更自然">随机延迟 <input type="number" id="apJitter" value="5" min="0" max="60" style="width:60px;"> 分钟</label>
+          <span class="grow"></span>
+          <button type="button" class="sec" onclick="runAiPlan()">重新生成</button>
+          <button type="button" id="apApplyBtn" onclick="applyAiPlan()">加入队列</button>
+        </div>
+      </div>
+    </div>
+    <div class="card" id="aiGenCard">
+      <div class="card-h"><h3>✨ AI 批量生成文案</h3><span class="sub">一次生成多条候选，勾选满意的加入文案库。需先在「设置」里配置 AI</span></div>
+      <form onsubmit="generateTextDrafts(event)">
+        <textarea name="topic" id="aiTopic" placeholder="写主题、语气和要求，例如：周末约玩的邀请文案，轻松幽默，中文，每条带一个 emoji，结尾放 https://example.com" aria-label="AI 写作要求" maxlength="2000" required></textarea>
+        <div class="row" style="justify-content:space-between;">
+          <label class="inline" title="把所选分类里浏览量最高的几条文案作为风格参考发给 AI"><input type="checkbox" id="aiUseExamples" checked> 参考文案库里表现最好的文案风格</label>
+          <span class="inline">
+            <label class="inline">生成 <input name="count" type="number" value="8" min="1" max="20" required style="width:64px;"> 条</label>
+            <button type="submit" id="aiGenBtn">一键生成</button>
+          </span>
+        </div>
+      </form>
+      <p id="draftGenerationStatus" class="muted" role="status"></p>
+      <div id="aiCandWrap" hidden>
+        <div class="filters" style="margin-top:6px;">
+          <label class="inline"><input type="checkbox" id="aiCandAll" onchange="toggleAllCandidates(this.checked)"> 全选</label>
+          <span class="muted" id="aiCandCount"></span>
+          <span style="flex:1"></span>
+          <label class="inline">存入文案分类 <select id="draftCategory"><option value="">未分类</option></select></label>
+          <button type="button" id="aiCandSaveBtn" onclick="saveSelectedCandidates()" disabled>加入文案库</button>
+          <button type="button" class="ghost sm" onclick="clearCandidates()">清空候选</button>
+        </div>
+        <div id="aiCandidates" class="cand-grid"></div>
+      </div>
+    </div>
     <div class="card">
       <div class="card-h"><h3>AI 写作</h3><span class="sub">用于文案库里的「AI 生成」</span></div>
       <div id="tabAi">
@@ -7010,6 +7361,9 @@ def _index_source() -> str:
         </form>
       </div>
     </div>
+  </section>
+  <section id="tabSettings" class="page" hidden>
+    
     <div class="card">
       <div class="card-h"><h3>发帖规则与数据备份</h3></div>
       <div class="fgrid">
@@ -7136,6 +7490,27 @@ def _index_source() -> str:
   </div>
 </div>
 
+<div class="modal-bg" id="editPostModal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="modal" style="max-width:520px;">
+    <h3>编辑推文</h3>
+    <form onsubmit="saveEditPost(event)">
+      <label class="field"><span class="lbl">发送时间</span><input type="datetime-local" id="editPostAt" required></label>
+      <label class="field"><span class="lbl">文案</span><textarea id="editPostContent" rows="5" maxlength="2000"></textarea></label>
+      <div class="row" style="justify-content:flex-end;margin-top:12px;"><button type="button" class="sec" onclick="document.getElementById('editPostModal').style.display='none'">取消</button> <button type="submit">保存</button></div>
+    </form>
+  </div>
+</div>
+<div class="modal-bg" id="batchReschModal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="modal" style="max-width:520px;">
+    <h3>批量改期</h3>
+    <div id="batchReschCount" class="muted" style="margin-bottom:10px;"></div>
+    <form onsubmit="saveBatchResched(event)">
+      <label class="field"><span class="lbl">第一条的发送时间</span><input type="datetime-local" id="batchReschStart" required></label>
+      <label class="field"><span class="lbl">每条间隔（分钟）</span><input type="number" id="batchReschStep" min="0" max="10080" value="30" required></label>
+      <div class="row" style="justify-content:flex-end;margin-top:12px;"><button type="button" class="sec" onclick="document.getElementById('batchReschModal').style.display='none'">取消</button> <button type="submit">改期</button></div>
+    </form>
+  </div>
+</div>
 <div class="modal-bg" id="infoModal" onclick="if(event.target===this)this.style.display='none'">
   <div class="modal" style="max-width:640px;">
     <div class="top" style="margin-bottom:12px;">
@@ -7653,6 +8028,7 @@ const TAB_META = {
   overview: ['概览', 'tabOverview'], manual: ['新建发帖', 'tabManual'], watch: ['自动取料', 'tabWatch'],
   text: ['文案库', 'tabText'], queue: ['发送队列', 'tabQueue'], history: ['历史记录', 'tabHistory'],
   analytics: ['数据分析', 'tabAnalytics'], settings: ['设置', 'tabSettings'], accounts: ['账号实况', 'tabAccounts'],
+  ai: ['AI 工具', 'tabAiMenu'],
   'account-mgr': ['账号管理', 'tabAccountMgr'],
   users: ['用户管理', 'tabUsers'],
 };
@@ -8002,18 +8378,19 @@ function showManualPlatform(mode) {
 function hasPerm(mod) {
   if (!currentUser) return true;
   if (currentUser.role === 'admin') return true;
+  // AI tools live in their own menu; visible to anyone who can use text generation, analytics or settings
+  if (mod === 'ai') return hasPerm('text') || hasPerm('analytics') || hasPerm('settings');
   return Array.isArray(currentUser.permissions) && currentUser.permissions.includes(mod);
 }
 function firstAllowedTab() {
   if (!currentUser || !Array.isArray(currentUser.permissions) || !currentUser.permissions.length) return 'overview';
-  for (const k of ['overview', 'queue', 'history', 'accounts', 'analytics', 'manual', 'watch', 'text', 'telegram', 'account-mgr', 'settings', 'users']) {
+  for (const k of ['overview', 'queue', 'history', 'accounts', 'analytics', 'manual', 'watch', 'text', 'ai', 'telegram', 'account-mgr', 'settings', 'users']) {
     if (hasPerm(k)) return k;
   }
   return 'overview';
 }
 function switchTab(tab) {
   if (tab === 'weekly') tab = 'queue';
-  if (tab === 'ai') tab = 'settings';
   if (tab === 'telegram') { switchTab('manual'); showManualPlatform('telegram'); return; }
   if (!TAB_META[tab]) tab = 'overview';
   if (currentUser && !hasPerm(tab)) tab = firstAllowedTab();
@@ -8030,7 +8407,8 @@ function switchTab(tab) {
   if (tab === 'overview') renderOverview();
   if (tab === 'manual') updateBatchUi();
   if (tab === 'queue') { loadPosts(); loadCalendar(); }
-  if (tab === 'analytics') { loadSummary(); loadAnalytics(); loadHeatmap(); initAiPlan(); }
+  if (tab === 'analytics') { loadSummary(); loadAnalytics(); loadHeatmap(); }
+  if (tab === 'ai') { loadAiSettings(); initAiPlan(); }
   if (tab === 'watch') { loadWatchRules(); tgLoadSettings().then(() => { tgLoadRules(); syncAllAccountSelectLogos(); }); }
   if (tab === 'history') loadHistory();
   if (tab === 'text') loadQueueGroups().then(loadTextAssets);
@@ -9699,7 +10077,7 @@ function renderHistoryTable() {
       </tr>`;
   }).join('');
 }
-const STATUS_LABELS = { pending: '待发', running: '发送中', sent: '已发', failed: '失败', deleted_on_x: '已从X删', weekly: '等待周排期' };
+const STATUS_LABELS = { pending: '待发', running: '发送中', uncertain: '待核对', sent: '已发', failed: '失败', deleted_on_x: '已从X删', weekly: '等待周排期' };
 function openHistoryRepostModal(postId) {
   const p = historyCache.find(x => x.id === postId);
   if (!p) return;
@@ -9767,6 +10145,8 @@ function renderPostsTable() {
   }
 
   document.getElementById('qFilterCount').innerText = `显示 ${all.length} / ${postsCache.length} 条`;
+  lastQueueFiltered = all;
+  updateQueuePauseBtn();
   const tb = document.getElementById('tbody');
   const sig = [activeQueueGroup, fAcc, fSt, fMedia, fDel, fFrom, fTo, fKw, fSort].join('|');
   const { rows } = pageSlice('queue', all, sig);
@@ -9782,9 +10162,9 @@ function renderPostsTable() {
       <td style="min-width:180px;"><div class="clamp" title="${esc(p.content || '')}">${p.content ? esc(p.content) : '<span class="muted">(纯媒体无文字)</span>'}</div>
         ${p.error_msg ? `<div class="muted" style="color:var(--bad);">${esc(p.error_msg)}</div>` : ''}
       </td>
-      <td class="status-${p.status}">${STATUS_LABELS[p.status] || p.status}</td>
+      <td class="status-${p.status}">${STATUS_LABELS[p.status] || p.status}${p.status === 'pending' && queuePaused.includes(p.account) ? '<div class="muted">账号已暂停</div>' : ''}</td>
       <td style="white-space:nowrap;">
-        ${['pending', 'failed'].includes(p.status) ? `<button type="button" class="sm" onclick="sendNow(${p.id})">立即发</button> ` : ''}
+        ${['pending', 'failed'].includes(p.status) ? `<button type="button" class="sec sm" onclick="openEditPost(${p.id})">编辑</button> <button type="button" class="sm" onclick="sendNow(${p.id})">立即发</button> ` : ''}
         <button type="button" class="sec sm" onclick="openPostRepostModal(${p.id})">重发</button>
         ${p.tweet_url ? `<a href="${esc(p.tweet_url)}" target="_blank" style="margin:0 4px;">推文</a>` : ''}
         ${p.screenshot_path ? `<a href="/screenshots/${esc(p.screenshot_path)}" target="_blank" style="margin:0 4px;">截图</a>` : ''}
@@ -9794,7 +10174,74 @@ function renderPostsTable() {
 }
 async function loadPosts() {
   postsCache = await fetch(`/api/posts?queue_group=${encodeURIComponent(activeQueueGroup)}`).then(x => x.json());
+  await loadQueuePause();
   renderPostsTable();
+}
+let lastQueueFiltered = [];
+let queuePaused = [];
+async function loadQueuePause() {
+  try { queuePaused = (await fetch('/api/queue-pause').then(x => x.json())).accounts || []; } catch { queuePaused = []; }
+}
+function updateQueuePauseBtn() {
+  const acc = document.getElementById('qFilterAcc').value;
+  const b = document.getElementById('qPauseBtn');
+  if (!b) return;
+  b.hidden = !acc;
+  if (!acc) return;
+  const on = queuePaused.some(x => x.toLowerCase() === acc.toLowerCase());
+  b.dataset.on = on ? '1' : '0';
+  b.innerText = on ? '恢复该账号队列' : '暂停该账号队列';
+  b.className = on ? 'sm' : 'ghost sm';
+}
+async function toggleQueuePause() {
+  const acc = document.getElementById('qFilterAcc').value;
+  if (!acc) return;
+  const wasOn = document.getElementById('qPauseBtn').dataset.on === '1';
+  const set = new Set(queuePaused);
+  if (wasOn) set.delete(acc); else set.add(acc);
+  const r = await fetch('/api/queue-pause', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accounts: [...set] }) });
+  if (!r.ok) { toast('保存失败', 'error'); return; }
+  queuePaused = [...set];
+  updateQueuePauseBtn(); renderPostsTable();
+  toast(wasOn ? '已恢复，该账号的待发推文会继续自动发送' : '已暂停：该账号的待发推文不会自动发送（手动“立即发”仍可用）', 'success');
+}
+function openEditPost(id) {
+  const p = postsCache.find(x => x.id === id);
+  if (!p) return;
+  editPostId = id;
+  document.getElementById('editPostAt').value = fmtLocal(new Date(p.scheduled_at));
+  document.getElementById('editPostContent').value = p.content || '';
+  document.getElementById('editPostModal').style.display = 'flex';
+}
+let editPostId = null;
+async function saveEditPost(e) {
+  e.preventDefault();
+  const body = { scheduled_at: document.getElementById('editPostAt').value, content: document.getElementById('editPostContent').value };
+  const r = await fetch(`/api/posts/${editPostId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { toast(d.detail || '保存失败', 'error'); return; }
+  document.getElementById('editPostModal').style.display = 'none';
+  toast('已保存', 'success');
+  loadPosts();
+}
+function openBatchResched() {
+  const ids = (lastQueueFiltered || []).filter(p => ['pending', 'failed'].includes(p.status));
+  if (!ids.length) { toast('当前筛选结果里没有待发或失败的推文', 'error'); return; }
+  document.getElementById('batchReschCount').innerText = `将改期 ${ids.length} 条（按现在的发送先后顺序排列，失败的也会一起改）`;
+  document.getElementById('batchReschStart').value = fmtLocal(new Date(Date.now() + 10 * 60000));
+  document.getElementById('batchReschStep').value = 30;
+  document.getElementById('batchReschModal').style.display = 'flex';
+}
+async function saveBatchResched(e) {
+  e.preventDefault();
+  const ids = (lastQueueFiltered || []).filter(p => ['pending', 'failed'].includes(p.status)).map(p => p.id);
+  const body = { ids, start: document.getElementById('batchReschStart').value, interval_minutes: +document.getElementById('batchReschStep').value };
+  const r = await fetch('/api/posts/batch-reschedule', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { toast(d.detail || '改期失败', 'error'); return; }
+  document.getElementById('batchReschModal').style.display = 'none';
+  toast(`已改期 ${d.updated} 条${d.skipped ? `，跳过 ${d.skipped} 条（已发送或正在发送）` : ''}`, 'success');
+  loadPosts();
 }
 async function sendNow(id) {
   await fetch(`/api/posts/${id}/send-now`, { method: 'POST' });
@@ -10211,7 +10658,7 @@ async function runAiPlan() {
 function renderAiPlan() {
   const p = apPlan; if (!p) return;
   document.getElementById('apResult').hidden = false;
-  document.getElementById('apSummary').innerHTML = `<b>AI 分析（${esc(p.account)}）</b>\n${esc(p.summary)}${p.best_times.length ? '\n<b>最佳时段：</b>' + p.best_times.map(esc).join('、') : ''}`;
+  document.getElementById('apSummary').innerHTML = `<b>AI 分析（${esc(p.account)}）</b>\n${esc(p.summary)}${p.best_times.length ? '\n<b>最佳时段：</b>' + p.best_times.map(esc).join('、') : ''}${(p.warnings || []).length ? `\n<b>已跳过 ${p.warnings.length} 条（不满足上限或间隔）：</b>\n` + p.warnings.map(w => '· ' + esc(w)).join('\n') : ''}`;
   const g = document.getElementById('apGroup'); const gv = g.value || 'AI 排期';
   const names = [...new Set(['AI 排期', ...queueGroups.map(x => x.name)])];
   g.replaceChildren(...names.map(n => new Option(n === 'AI 排期' && !queueGroups.some(x => x.name === n) ? 'AI 排期（新建）' : n, n)));
@@ -10290,9 +10737,24 @@ function renderHeatmap() {
   });
   document.getElementById('hmTable').innerHTML = html;
 }
-let calData = null;
+let calData = null, calView = 'week';
+function calDayCount() { return calView === 'month' ? 31 : 7; }
+function setCalView(v) {
+  calView = v === 'month' ? 'month' : 'week';
+  document.getElementById('calWeek').classList.toggle('on', calView === 'week');
+  document.getElementById('calMonth').classList.toggle('on', calView === 'month');
+  document.getElementById('calLegend').hidden = calView === 'month';
+  calData = null;
+  document.getElementById('calGrid').innerHTML = '<div class="muted">加载中…</div>';
+  loadCalendar();
+}
 async function loadCalendar() {
-  try { calData = await fetch('/api/schedule/week').then(r => r.json()); renderCalendar(); }
+  const want = calView;
+  try {
+    const d = await fetch(`/api/schedule/week?days=${calDayCount()}`).then(r => r.json());
+    if (want !== calView) return;
+    calData = d; renderCalendar();
+  }
   catch { document.getElementById('calGrid').innerHTML = '<div class="muted">加载失败</div>'; }
 }
 function renderCalendar() {
@@ -10327,25 +10789,37 @@ function renderCalendar() {
   const accs = fAcc ? [fAcc] : [...new Set([...d.accounts, ...d.events.map(e => e.account)])];
   const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   const today = d.days[0];
-  const label = ds => ds === today ? '今天' : ds === d.days[1] ? '明天' : `${ds.slice(5)} ${WD[new Date(ds + 'T12:00:00').getDay()]}`;
-  if (!days.length) { box.style.gridTemplateColumns = '1fr'; box.innerHTML = '<div class="muted">所选日期不在未来 7 天内</div>'; document.getElementById('calSub').textContent = ''; return; }
-  box.style.gridTemplateColumns = `150px repeat(${days.length}, minmax(110px, 1fr))`;
+  const month = calView === 'month';
+  const label = ds => month ? `${Number(ds.slice(8))}<small>${'日一二三四五六'[new Date(ds + 'T12:00:00').getDay()]}</small>`
+    : ds === today ? '今天' : ds === d.days[1] ? '明天' : `${ds.slice(5)} ${WD[new Date(ds + 'T12:00:00').getDay()]}`;
+  const span = d.days.length;
+  if (!days.length) { box.style.gridTemplateColumns = '1fr'; box.innerHTML = `<div class="muted">所选日期不在未来 ${span} 天内</div>`; document.getElementById('calSub').textContent = ''; return; }
+  box.style.gridTemplateColumns = month ? `150px repeat(${days.length}, minmax(30px, 1fr))` : `150px repeat(${days.length}, minmax(110px, 1fr))`;
   let html = '<div></div>' + days.map(ds => `<div class="h ${ds === today ? 'today' : ''}">${label(ds)}</div>`).join('');
   let nPost = 0, nRule = 0; const emptyAccs = [];
+  const evIn = a => ev.filter(e => e.account === a && days.includes(e.at.slice(0, 10)));
   for (const a of accs) {
-    if (!fAcc && !ev.some(e => e.account === a && days.includes(e.at.slice(0, 10)))) { emptyAccs.push(a); continue; }
+    if (!fAcc && !evIn(a).length) { emptyAccs.push(a); continue; }
     html += `<div class="acc">${accBadgeHtml(a)}</div>`;
     for (const ds of days) {
       const list = ev.filter(e => e.account === a && e.at.slice(0, 10) === ds);
       nPost += list.filter(e => e.kind !== 'rule').length; nRule += list.filter(e => e.kind === 'rule').length;
+      if (month) {
+        const posts = list.filter(e => e.kind !== 'rule');
+        const tip = posts.map(e => `${e.at.slice(11, 16)} ${e.title}`).join('\n');
+        html += `<div class="cell m ${posts.length ? '' : 'empty-day'}">${posts.length ? `<span class="mcount" title="${esc(tip)}">${posts.length}</span>` : ''}</div>`;
+        continue;
+      }
       html += `<div class="cell">${list.length ? `<span class="cnt">${list.length} 条</span>` : ''}${list.map(e =>
         `<span class="chip ${e.kind}" title="${esc((e.queue_group ? '[' + e.queue_group + '] ' : '') + e.title)}">${e.at.slice(11, 16)}</span>`).join('')}</div>`;
     }
   }
-  if (emptyAccs.length) html += `<div class="cal-note" style="grid-column:1/-1;">另有 ${emptyAccs.length} 个账号未来 7 天没有排期：${emptyAccs.map(esc).join('、')}</div>`;
+  if (emptyAccs.length) html += `<div class="cal-note" style="grid-column:1/-1;">另有 ${emptyAccs.length} 个账号未来 ${days.length} 天没有排期：${emptyAccs.map(esc).join('、')}</div>`;
   box.innerHTML = html;
   const filtered = fAcc || (fSt && fSt !== 'open') || fMedia || fFrom || fTo || fKw || grp || !showRules;
-  document.getElementById('calSub').textContent = `已排期 ${nPost} 条 · 预计自动取料 ${nRule} 次${filtered ? '（已筛选）' : ''}`;
+  document.getElementById('calSub').textContent = month
+    ? `未来 ${days.length} 天已排期 ${nPost} 条${filtered ? '（已筛选）' : ''}`
+    : `已排期 ${nPost} 条 · 预计自动取料 ${nRule} 次${filtered ? '（已筛选）' : ''}`;
 }
 async function loadMediaSettings() {
   try {
