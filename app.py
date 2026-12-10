@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import hashlib
+import hmac
+import http.client
 import json
 import os
 import random
@@ -13,36 +15,34 @@ import mimetypes
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import timezone
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
-from playwright.async_api import async_playwright
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request as WebRequest, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-TZ = ZoneInfo("Asia/Singapore")
-DATA_DIR = Path("/app/data")
+TZ = ZoneInfo(os.environ.get("AUTOSOCIAL_TZ") or os.environ.get("TZ") or "UTC")
+DATA_DIR = Path(os.environ.get("AUTOSOCIAL_DATA_DIR", "/app/data")).resolve()
 AI_SETTINGS_PATH = DATA_DIR / ".ai-settings.json"
-ACCOUNTS_DIR = DATA_DIR / "accounts"
 UPLOAD_DIR = DATA_DIR / "uploads"
 SCREENSHOT_DIR = DATA_DIR / "screenshots"
 DB_PATH = DATA_DIR / "xbot.db"
-LEGACY_AUTH_PATH = DATA_DIR / "auth.json"
-NAS_ROOT = Path("/app/nas_root")
+NAS_ROOT = Path(os.environ.get("AUTOSOCIAL_MEDIA_DIR", "/app/nas_root")).resolve()
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MEDIA_EXTS = VIDEO_EXTS | IMAGE_EXTS
 MAX_VIDEO_SECONDS = 140.0
 
-ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_DIR = DATA_DIR / "thumbs"
@@ -50,6 +50,7 @@ THUMB_DIR.mkdir(parents=True, exist_ok=True)
 
 publish_lock = asyncio.Lock()
 watch_lock = asyncio.Lock()
+native_analytics_lock = asyncio.Lock()
 scheduler = AsyncIOScheduler(timezone=TZ)
 
 
@@ -158,6 +159,7 @@ def get_db():
 
 def init_db():
     with get_db() as conn:
+        conn.execute("BEGIN")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS posts (
@@ -197,11 +199,24 @@ def init_db():
         if "buffer_post_id" not in cols:
             conn.execute("ALTER TABLE posts ADD COLUMN buffer_post_id TEXT")
 
-        ana_cols = [r["name"] for r in conn.execute("PRAGMA table_info(tweet_analytics)").fetchall()]
-        if "buffer_post_id" not in ana_cols:
-            conn.execute("ALTER TABLE tweet_analytics ADD COLUMN buffer_post_id TEXT")
-        # repair bookmark counts inflated x1e9 by the old metric parser
-        conn.execute("UPDATE tweet_analytics SET bookmarks = bookmarks / 1000000000 WHERE bookmarks >= 1000000000 AND bookmarks % 1000000000 = 0")
+        if "platform" not in cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN platform TEXT")
+        if "connector" not in cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN connector TEXT")
+        if "remote_post_id" not in cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN remote_post_id TEXT")
+
+        conn.execute(
+            """UPDATE posts
+               SET platform = CASE WHEN buffer_post_id LIKE 'at://%' THEN 'bsky' ELSE 'x' END,
+                   connector = CASE WHEN buffer_post_id LIKE 'at://%' THEN 'atproto' ELSE 'buffer' END,
+                   remote_post_id = buffer_post_id
+               WHERE buffer_post_id IS NOT NULL AND remote_post_id IS NULL"""
+        )
+        conn.execute(
+            """UPDATE posts SET platform = 'x' WHERE platform IS NULL AND
+               (tweet_url LIKE 'https://x.com/%' OR tweet_url LIKE 'https://twitter.com/%')"""
+        )
 
         conn.execute(
             """
@@ -248,6 +263,44 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS analytics_sources (
+                account TEXT PRIMARY KEY, platform TEXT NOT NULL, access_token TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS native_post_metrics (
+                post_id INTEGER PRIMARY KEY, native_id TEXT NOT NULL, metrics TEXT, fetched_at TEXT, checked_at TEXT
+            )"""
+        )
+        for _r in conn.execute(
+            """SELECT p.id, p.platform, p.tweet_url FROM posts p
+               LEFT JOIN native_post_metrics n ON n.post_id = p.id
+               WHERE p.status = 'sent' AND p.tweet_url IS NOT NULL AND p.tweet_url != ''
+                 AND p.platform IN ('x', 'threads') AND n.post_id IS NULL"""
+        ).fetchall():
+            _nid = None
+            _u = (_r["tweet_url"] or "").strip()
+            if _r["platform"] == "x":
+                _m = re.fullmatch(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[^/]+/status/(\d+)(?:[/?#].*)?", _u)
+                _nid = _m.group(1) if _m else None
+            elif _r["platform"] == "threads":
+                _m = re.search(r"/(\d{10,32})(?:[/?#].*)?$", _u)
+                _nid = _m.group(1) if _m else None
+            if _nid:
+                conn.execute("INSERT OR IGNORE INTO native_post_metrics (post_id, native_id) VALUES (?, ?)", (_r["id"], _nid)
+        )
+        ana_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tweet_analytics)")}
+        if "remote_post_id" not in ana_cols:
+            conn.execute("ALTER TABLE tweet_analytics ADD COLUMN remote_post_id TEXT")
+        if "buffer_post_id" in ana_cols:
+            conn.execute(
+                """UPDATE tweet_analytics SET remote_post_id = buffer_post_id
+                   WHERE remote_post_id IS NULL AND buffer_post_id IS NOT NULL"""
+            )
+        # Repair bookmark counts inflated by the old metric parser.
+        conn.execute("UPDATE tweet_analytics SET bookmarks = bookmarks / 1000000000 WHERE bookmarks >= 1000000000 AND bookmarks % 1000000000 = 0")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS text_assets (
@@ -350,6 +403,22 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                permissions TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_login_at TEXT
+            )
+            """
+        )
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_clean_days', '-1')")
         conn.execute(
             """
@@ -397,8 +466,6 @@ def init_db():
             conn.execute(f"""DELETE FROM queue_groups WHERE name NOT IN ('默认队列', '爆款重发')
                 AND name IN (SELECT name FROM text_categories) AND name NOT IN {used_by_queue}""")
 
-    if LEGACY_AUTH_PATH.exists() and not any(ACCOUNTS_DIR.glob("*.json")):
-        shutil.copy2(LEGACY_AUTH_PATH, ACCOUNTS_DIR / "default.json")
 
 
 def get_video_duration(file_path: Path) -> Optional[float]:
@@ -494,8 +561,15 @@ def bsky_xrpc_bytes(url: str, raw_bytes: bytes, content_type: str, bearer: str, 
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        err_txt = e.read().decode("utf-8", errors="ignore")[:400]
-        raise RuntimeError(f"Bluesky 上传 HTTP {e.code}: {err_txt}")
+        err_raw = e.read().decode("utf-8", errors="ignore")
+        if e.code == 409:
+            try:
+                err_json = json.loads(err_raw)
+                if isinstance(err_json, dict) and err_json.get("jobId"):
+                    return err_json
+            except Exception:
+                pass
+        raise RuntimeError(f"Bluesky 上传 HTTP {e.code}: {err_raw[:400]}")
     except Exception as e:
         raise RuntimeError(f"Bluesky 上传失败: {e}")
 
@@ -725,8 +799,10 @@ def pick_library_caption(conn, account: str, category: str, now_dt: datetime):
     fresh = [c for c in contents if not last.get(c.strip()) or last[c.strip()] < cutoff]
     if fresh:
         return random.choice(fresh), ""
-    oldest = min(contents, key=lambda c: last.get(c.strip()) or now_dt)
-    return oldest, f"；分类里的文案都在 {days:g} 天冷却期内，已用最久没发的一条"
+    # All in cooldown: pick randomly among the least-recently-used third, so it still varies.
+    by_age = sorted(contents, key=lambda c: last.get(c.strip()) or now_dt)
+    pool = by_age[:max(2, -(-len(by_age) // 3))]
+    return random.choice(pool), f"分类里的文案都在 {days:g} 天冷却期内，已从最久没发的 {len(pool)} 条里随机选"
 
 
 def _takeover_map() -> dict:
@@ -797,7 +873,7 @@ def known_account_names() -> list:
         ch = json.loads(get_setting("buffer_channel_map", "{}") or "{}")
     except ValueError:
         ch = {}
-    return sorted(set([p.stem for p in ACCOUNTS_DIR.glob("*.json")] + list(ch.keys())))
+    return sorted(set(ch.keys()))
 
 
 def normalize_account_case():
@@ -858,7 +934,8 @@ def _per_day(rule) -> float:
 
 def rule_stock(rule) -> dict:
     import time as _time
-    key = (rule["id"], rule["nas_folder"], rule["account"])
+    platform = publishing_platform(rule["account"])
+    key = (rule["id"], rule["nas_folder"], rule["account"], platform)
     hit = _stock_cache.get(key)
     if hit and _time.time() - hit[0] < 300:
         return hit[1]
@@ -872,7 +949,8 @@ def rule_stock(rule) -> dict:
             subdirs[:] = [d for d in subdirs if not d.startswith((".", "@", "#")) and d != "lost+found"
                           and not (long_dir and (Path(root_dir) / d).resolve() == long_dir)]
             for f in filenames:
-                if not f.startswith((".", "@", "#")) and Path(f).suffix.lower() in MEDIA_EXTS:
+                suffix = Path(f).suffix.lower()
+                if not f.startswith((".", "@", "#")) and suffix in MEDIA_EXTS and not buffer_media_error(platform, suffix):
                     rels.append(str((Path(root_dir) / f).relative_to(root_res)))
         with get_db() as conn:
             used = conn.execute("SELECT rel_path, sha256 FROM used_fingerprints WHERE account = ?", (rule["account"],)).fetchall()
@@ -909,8 +987,8 @@ def resolve_long_video_dir(rel: Optional[str] = None) -> Optional[Path]:
 
 
 def move_long_video(src: Path) -> Optional[str]:
-    """Move an over-length video into the long-video folder, keeping its path under /volume1.
-    Returns the new path relative to /volume1, or None when no folder is configured."""
+    """Move an over-length video into the long-video folder, preserving its path under the media root.
+    Returns the new path relative to the media root, or None when no folder is configured."""
     dest_root = resolve_long_video_dir()
     if not dest_root:
         return None
@@ -936,15 +1014,29 @@ def _json_setting(d: dict, key: str, default):
     return val if isinstance(val, type(default)) else default
 
 
+BUFFER_SERVICE_PLATFORMS = {
+    "twitter": "x", "x": "x", "instagram": "instagram", "facebook": "facebook",
+    "threads": "threads", "linkedin": "linkedin", "tiktok": "tiktok",
+}
+BUFFER_PLATFORM_NAMES = {
+    "x": "X", "instagram": "Instagram", "facebook": "Facebook Pages",
+    "threads": "Threads", "linkedin": "LinkedIn", "tiktok": "TikTok",
+}
+
+
 def get_buffer_settings(account: Optional[str] = None) -> dict:
     """Buffer config. The primary Buffer login lives in buffer_api_key/buffer_org_id;
-    extra logins live in buffer_accounts. buffer_channel_owner maps an X account to the
+    extra logins live in buffer_accounts. buffer_channel_owner maps a channel alias to the
     Buffer login that owns its channel. Passing `account` returns that login's key/org."""
     with get_db() as conn:
         rows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'buffer_%' OR key = 'public_media_base'").fetchall()
     d = {r["key"]: r["value"] for r in rows}
-    ch_map = _json_setting(d, "buffer_channel_map", {})
+    ch_map = {
+        alias: cid for alias, cid in _json_setting(d, "buffer_channel_map", {}).items()
+        if isinstance(cid, str) and cid
+    }
     owners = _json_setting(d, "buffer_channel_owner", {})
+    platform_by_channel = _json_setting(d, "buffer_platform_by_channel", {})
     extras = [a for a in _json_setting(d, "buffer_accounts", []) if isinstance(a, dict) and a.get("id") and a.get("api_key")]
     main = {"id": "main", "label": "主账号", "api_key": (d.get("buffer_api_key") or "").strip(), "org_id": (d.get("buffer_org_id") or "").strip()}
     logins = ([main] if main["api_key"] else []) + extras
@@ -953,6 +1045,8 @@ def get_buffer_settings(account: Optional[str] = None) -> dict:
         "org_id": main["org_id"],
         "public_media_base": (d.get("public_media_base") or "").strip().rstrip("/"),
         "channel_map": ch_map,
+        "platform_by_channel": platform_by_channel,
+        "channel_platforms": {alias: platform_by_channel.get(cid, "x") for alias, cid in ch_map.items()},
         "channel_owner": owners,
         "buffer_accounts": logins,
         "extra_accounts": extras,
@@ -963,27 +1057,37 @@ def get_buffer_settings(account: Optional[str] = None) -> dict:
         if login:
             cfg["api_key"] = login["api_key"]
             cfg["org_id"] = login.get("org_id", "")
+        elif owner_id != "main":
+            cfg["api_key"] = ""
+            cfg["org_id"] = ""
     return cfg
 
 
-def save_buffer_logins(extras: Optional[list] = None, channel_owner: Optional[dict] = None):
+def save_buffer_settings(
+    api_key: Optional[str] = None,
+    org_id: Optional[str] = None,
+    public_media_base: Optional[str] = None,
+    channel_map: Optional[dict] = None,
+    channel_owner: Optional[dict] = None,
+    platform_by_channel: Optional[dict] = None,
+    extras: Optional[list] = None,
+):
+    scalar_settings = {
+        "buffer_api_key": api_key,
+        "buffer_org_id": org_id,
+        "public_media_base": public_media_base.strip().rstrip("/") if public_media_base is not None else None,
+    }
+    json_settings = {
+        "buffer_channel_map": channel_map,
+        "buffer_channel_owner": channel_owner,
+        "buffer_platform_by_channel": platform_by_channel,
+        "buffer_accounts": extras,
+    }
     with get_db() as conn:
-        if extras is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_accounts', ?)", (json.dumps(extras, ensure_ascii=False),))
-        if channel_owner is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_owner', ?)", (json.dumps(channel_owner, ensure_ascii=False),))
-
-
-def save_buffer_settings(api_key: Optional[str] = None, org_id: Optional[str] = None, public_media_base: Optional[str] = None, channel_map: Optional[dict] = None):
-    with get_db() as conn:
-        if api_key is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_api_key', ?)", (api_key.strip(),))
-        if org_id is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_org_id', ?)", (org_id.strip(),))
-        if public_media_base is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('public_media_base', ?)", (public_media_base.strip().rstrip("/"),))
-        if channel_map is not None:
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_map', ?)", (json.dumps(channel_map, ensure_ascii=False),))
+        conn.executemany("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [
+            *((key, value.strip()) for key, value in scalar_settings.items() if value is not None),
+            *((key, json.dumps(value, ensure_ascii=False)) for key, value in json_settings.items() if value is not None),
+        ])
 
 
 def buffer_graphql(query: str, variables: Optional[dict] = None, api_key: Optional[str] = None) -> dict:
@@ -1031,154 +1135,165 @@ def create_public_media_token(file_path: Path, post_id: int) -> str:
     return token
 
 
+@dataclass(frozen=True)
+class PublishResult:
+    remote_post_id: str
+    url: Optional[str] = None
+
+
+class PublishConfigurationError(RuntimeError):
+    pass
+
+
+def publishing_platform(account: str) -> Optional[str]:
+    if account in get_bsky_accounts():
+        return "bsky"
+    return get_buffer_settings()["channel_platforms"].get(account)
+
+
+def buffer_media_error(platform: Optional[str], suffix: str) -> Optional[str]:
+    if not suffix and platform == "instagram":
+        return "Instagram 帖子必须附带图片或视频"
+    if platform == "tiktok" and suffix not in {".mp4", ".mov", ".webm"}:
+        return "TikTok 帖子必须附带 MP4、MOV 或 WebM 视频"
+    if platform in {"instagram", "threads"} and (
+        suffix == ".gif" or (suffix in VIDEO_EXTS and suffix not in {".mp4", ".mov"})
+    ):
+        return f"{BUFFER_PLATFORM_NAMES[platform]} 请使用静态图片或 MP4、MOV 视频"
+    if platform in {"facebook", "linkedin"} and suffix == ".webm":
+        return f"{BUFFER_PLATFORM_NAMES[platform]} 请使用 MP4、MOV 或 M4V 视频"
+    return None
+
+
+def publish_buffer_post(
+    cfg: dict, account: str, platform: str, content: str, image_path: Optional[str], post_id: int,
+) -> PublishResult:
+    channel_id = cfg["channel_map"].get(account)
+    if not cfg["api_key"]:
+        raise PublishConfigurationError("未配置 Buffer API Key")
+    if not channel_id:
+        raise PublishConfigurationError(f"账号 [{account}] 未绑定 Buffer Channel ID")
+
+    suffix = Path(image_path).suffix.lower() if image_path else ""
+    media_error = buffer_media_error(platform, suffix)
+    if media_error:
+        raise PublishConfigurationError(media_error)
+
+    due_utc = datetime.now(timezone.utc) + timedelta(seconds=30)
+    post_input = {
+        "text": content,
+        "channelId": channel_id,
+        "schedulingType": "automatic",
+        "mode": "customScheduled",
+        "dueAt": due_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "assets": [],
+    }
+    if platform == "instagram":
+        post_input["metadata"] = {"instagram": {"type": "reel" if suffix in VIDEO_EXTS else "post"}}
+    elif platform == "facebook":
+        post_input["metadata"] = {"facebook": {"type": "post"}}
+
+    if image_path:
+        file_path = Path(image_path)
+        if not file_path.is_file():
+            raise PublishConfigurationError(f"本地媒体文件不存在: {image_path}")
+        base = cfg["public_media_base"]
+        if not base.startswith("https://"):
+            raise PublishConfigurationError("带图片/视频发帖需在 Buffer 设置填写 HTTPS 公网媒体地址")
+        token = create_public_media_token(file_path, post_id)
+        kind = "video" if suffix in VIDEO_EXTS else "image"
+        post_input["assets"] = [{kind: {"url": f"{base}/public-media/{token}"}}]
+
+    mutation = """
+    mutation CreatePost($input: CreatePostInput!) {
+      createPost(input: $input) {
+        ... on PostActionSuccess { post { id } }
+        ... on MutationError { message }
+      }
+    }
+    """
+    data = buffer_graphql(mutation, {"input": post_input}, cfg["api_key"])
+    response = data.get("createPost") or {}
+    remote_id = (response.get("post") or {}).get("id")
+    if not remote_id:
+        raise RuntimeError(response.get("message") or "Buffer 未返回发布记录 ID")
+    return PublishResult(remote_id)
+
+
+def publish_bluesky_post(config: dict, content: str, image_path: Optional[str]) -> PublishResult:
+    result = bsky_publish_sync(config, content, image_path)
+    return PublishResult(result["uri"], result.get("web_url"))
+
+
 async def publish_post_by_id(post_id: int):
     async with publish_lock:
         with get_db() as conn:
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             if not row or row["status"] not in ("pending", "failed"):
                 return
-            conn.execute("UPDATE posts SET status = 'running', error_msg = NULL WHERE id = ?", (post_id,))
 
         account = safe_account_name(row["account"])
-        bsky_map = get_bsky_accounts()
-        if account in bsky_map:
-            try:
-                res = await asyncio.to_thread(bsky_publish_sync, bsky_map[account], row["content"] or "", row["image_path"])
-                now_iso = datetime.now(TZ).isoformat(timespec="seconds")
-                web_url = res.get("web_url") or ""
-                uri = res.get("uri") or ""
-                with get_db() as conn:
-                    conn.execute(
-                        "UPDATE posts SET status = 'sent', sent_at = ?, tweet_url = ?, buffer_post_id = ?, error_msg = NULL WHERE id = ?",
-                        (now_iso, web_url, uri, post_id),
-                    )
-                    conn.execute(
-                        """INSERT INTO tweet_analytics (post_id, account, tweet_url, buffer_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?)
-                           ON CONFLICT(post_id) DO UPDATE SET tweet_url=excluded.tweet_url, buffer_post_id=excluded.buffer_post_id, sent_at=excluded.sent_at""",
-                        (post_id, account, web_url, uri, row["sha256"], row["file_name"], row["content"] or "", now_iso, now_iso),
-                    )
-            except Exception as e:
-                err_str = str(e)[:500]
-                cur_retry = row["retry_count"] if "retry_count" in row.keys() and row["retry_count"] is not None else 0
-                with get_db() as conn:
-                    if cur_retry < 2 and "401" not in err_str and "Authentication" not in err_str:
-                        retry_at = (datetime.now(TZ) + timedelta(minutes=5)).isoformat(timespec="seconds")
-                        conn.execute(
-                            "UPDATE posts SET status = 'pending', retry_count = ?, scheduled_at = ?, error_msg = ? WHERE id = ?",
-                            (cur_retry + 1, retry_at, f"自动重试({cur_retry + 1}/2): {err_str[:220]}", post_id),
-                        )
-                    else:
-                        conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", (err_str, post_id))
-            return
-
-        bcfg = get_buffer_settings(account)
-        channel_id = bcfg["channel_map"].get(account, "")
-        if not bcfg["api_key"]:
-            with get_db() as conn:
-                conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", ("未配置 Buffer API Key", post_id))
-            return
-        if not channel_id:
-            with get_db() as conn:
-                conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", (f"账号 [{account}] 未绑定 Buffer Channel ID，请在「Buffer API 设置」中同步并绑定", post_id))
-            return
+        bsky_config = get_bsky_accounts().get(account)
+        connector = row["connector"] or (
+            "atproto" if row["platform"] == "bsky" or (not row["platform"] and bsky_config is not None) else "buffer"
+        )
+        buffer_cfg = get_buffer_settings(account) if connector == "buffer" else None
+        configured_platform = buffer_cfg["channel_platforms"].get(account) if buffer_cfg else "bsky"
+        platform = row["platform"] or configured_platform
+        with get_db() as conn:
+            claimed = conn.execute(
+                """UPDATE posts SET status = 'running', error_msg = NULL, platform = ?, connector = ?
+                   WHERE id = ? AND status IN ('pending', 'failed')""",
+                (platform, connector, post_id),
+            ).rowcount
+            if not claimed:
+                return
 
         content = row["content"] or ""
         image_path = row["image_path"]
-        assets = []
-        if image_path:
-            fpath = Path(image_path)
-            if not fpath.exists():
-                with get_db() as conn:
-                    conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", (f"本地/NAS 媒体文件不存在: {image_path}", post_id))
-                return
-            base = bcfg["public_media_base"]
-            if not base.startswith("https://"):
-                with get_db() as conn:
-                    conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", ("带图片/视频发帖需先在「Buffer API 设置」填写以 https:// 开头的公网媒体域名（如 Cloudflare Tunnel）", post_id))
-                return
-            token = create_public_media_token(fpath, post_id)
-            media_url = f"{base}/public-media/{token}"
-            if fpath.suffix.lower() in VIDEO_EXTS:
-                assets.append({"video": {"url": media_url}})
-            else:
-                assets.append({"image": {"url": media_url}})
-
-        due_utc = (datetime.now(timezone.utc) + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        post_input = {
-            "text": content,
-            "channelId": channel_id,
-            "schedulingType": "automatic",
-            "mode": "customScheduled",
-            "dueAt": due_utc,
-        }
-        if assets:
-            post_input["assets"] = assets
-
-        mutation = """
-        mutation CreatePost($input: CreatePostInput!) {
-          createPost(input: $input) {
-            ... on PostActionSuccess {
-              post { id text dueAt }
-            }
-            ... on MutationError {
-              message
-            }
-          }
-        }
-        """
         try:
-            data = await asyncio.to_thread(buffer_graphql, mutation, {"input": post_input}, bcfg["api_key"])
-            res = data.get("createPost") or {}
-            if res.get("post") and res["post"].get("id"):
-                bpost_id = res["post"]["id"]
-                now_iso = datetime.now(TZ).isoformat(timespec="seconds")
-                with get_db() as conn:
-                    conn.execute(
-                        "UPDATE posts SET status = 'sent', sent_at = ?, buffer_post_id = ?, error_msg = NULL WHERE id = ?",
-                        (now_iso, bpost_id, post_id),
-                    )
-                    conn.execute(
-                        """INSERT INTO tweet_analytics (post_id, account, buffer_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?)
-                           ON CONFLICT(post_id) DO UPDATE SET buffer_post_id=excluded.buffer_post_id, sent_at=excluded.sent_at""",
-                        (post_id, account, bpost_id, row["sha256"], row["file_name"], content, now_iso, now_iso),
-                    )
+            if connector == "atproto":
+                if bsky_config is None:
+                    raise PublishConfigurationError(f"Bluesky 账号 [{account}] 未配置")
+                result = await asyncio.to_thread(publish_bluesky_post, bsky_config, content, image_path)
             else:
-                raise RuntimeError(res.get("message") or f"Buffer 返回异常: {res}")
-        except Exception as e:
-            err_str = str(e)[:500]
-            cur_retry = row["retry_count"] if "retry_count" in row.keys() and row["retry_count"] is not None else 0
-            is_cfg_err = ("未配置" in err_str) or ("未绑定" in err_str) or ("https://" in err_str)
+                if configured_platform and platform != configured_platform:
+                    raise PublishConfigurationError(f"账号 [{account}] 的平台已更改，请重新排期")
+                result = await asyncio.to_thread(publish_buffer_post, buffer_cfg, account, platform, content, image_path, post_id)
+        except Exception as exc:
+            error = str(exc)[:500]
+            blocked = isinstance(exc, PublishConfigurationError) or (
+                connector == "atproto" and ("401" in error or "Authentication" in error)
+            )
+            retries = row["retry_count"]
             with get_db() as conn:
-                if (not is_cfg_err) and cur_retry < 2:
+                if blocked or retries >= 2:
+                    conn.execute("UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?", (error, post_id))
+                else:
                     retry_at = (datetime.now(TZ) + timedelta(minutes=5)).isoformat(timespec="seconds")
                     conn.execute(
                         "UPDATE posts SET status = 'pending', retry_count = ?, scheduled_at = ?, error_msg = ? WHERE id = ?",
-                        (cur_retry + 1, retry_at, f"自动重试({cur_retry + 1}/2): {err_str[:220]}", post_id),
+                        (retries + 1, retry_at, f"自动重试({retries + 1}/2): {error[:220]}", post_id),
                     )
-                else:
-                    conn.execute(
-                        "UPDATE posts SET status = 'failed', error_msg = ? WHERE id = ?",
-                        (err_str, post_id),
-                    )
+            return
 
-
-def parse_metric_num(raw: str) -> int:
-    if not raw:
-        return 0
-    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([KMBkmb](?![A-Za-z]))?", raw.replace(",", ""))
-    if not m:
-        return 0
-    val = float(m.group(1))
-    suf = (m.group(2) or "").upper()
-    if suf == "K":
-        val *= 1000
-    elif suf == "M":
-        val *= 1000000
-    elif suf == "B":
-        val *= 1000000000
-    return int(val)
+        now = datetime.now(TZ).isoformat(timespec="seconds")
+        buffer_id = result.remote_post_id if connector == "buffer" else None
+        with get_db() as conn:
+            conn.execute(
+                """UPDATE posts SET status = 'sent', sent_at = ?, tweet_url = ?,
+                   buffer_post_id = ?, remote_post_id = ?, error_msg = NULL WHERE id = ?""",
+                (now, result.url, buffer_id, result.remote_post_id, post_id),
+            )
+            conn.execute(
+                """INSERT INTO tweet_analytics (post_id, account, tweet_url, remote_post_id, sha256, file_name,
+                   content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?)
+                   ON CONFLICT(post_id) DO UPDATE SET tweet_url=excluded.tweet_url,
+                       remote_post_id=excluded.remote_post_id, sent_at=excluded.sent_at""",
+                (post_id, account, result.url, result.remote_post_id, row["sha256"], row["file_name"], content, now, now),
+            )
+            auto_link_native_post_id(conn, post_id, row["platform"], result.url)
 
 
 def compute_file_sha256_simple(file_path: Path) -> Optional[str]:
@@ -1197,131 +1312,125 @@ def compute_file_sha256_simple(file_path: Path) -> Optional[str]:
         return None
 
 
-async def extract_metrics_from_page(page):
-    return await page.evaluate(
-        r"""() => {
-            const out = [];
-            for (const art of document.querySelectorAll('article[data-testid="tweet"]')) {
-                const time = art.querySelector('time[datetime]');
-                const lnk = time?.closest('a[href*="/status/"]');
-                if (!lnk) continue;
-                const href = lnk.getAttribute('href') || '';
-                const m = href.match(/\/status\/(\d+)/);
-                if (!m) continue;
-                const tid = m[1];
-                const getTxt = (sel) => {
-                    const el = art.querySelector(sel);
-                    if (!el) return '';
-                    return el.getAttribute('aria-label') || el.innerText || '';
-                };
-                out.push({
-                    tweet_id: tid,
-                    href: href,
-                    content: art.querySelector('[data-testid="tweetText"]')?.innerText || '',
-                    sent_at: time.getAttribute('datetime'),
-                    replies: getTxt('[data-testid="reply"]'),
-                    reposts: getTxt('[data-testid="retweet"]'),
-                    likes: getTxt('[data-testid="like"], [data-testid="unlike"]'),
-                    bookmarks: getTxt('[data-testid="bookmark"], [data-testid="removeBookmark"]'),
-                    views: getTxt('a[href*="/analytics"]'),
-                });
-            }
-            return out;
-        }"""
+DIRECT_ANALYTICS_PLATFORMS = {"x", "threads"}
+
+
+def extract_native_post_id(platform: Optional[str], tweet_url: Optional[str]) -> Optional[str]:
+    url = (tweet_url or "").strip()
+    if not url:
+        return None
+    if platform == "x" or re.match(r"^https?://(?:www\.)?(?:x\.com|twitter\.com)/", url):
+        m = re.fullmatch(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[^/]+/status/(\d+)(?:[/?#].*)?", url)
+        return m.group(1) if m else None
+    if platform == "threads":
+        m = re.search(r"/(\d{10,32})(?:[/?#].*)?$", url)
+        return m.group(1) if m else None
+    return None
+
+
+def auto_link_native_post_id(conn, post_id: int, platform: Optional[str], tweet_url: Optional[str]) -> Optional[str]:
+    if platform not in DIRECT_ANALYTICS_PLATFORMS:
+        return None
+    native_id = extract_native_post_id(platform, tweet_url)
+    if not native_id:
+        return None
+    conn.execute(
+        "INSERT OR IGNORE INTO native_post_metrics (post_id, native_id) VALUES (?, ?)",
+        (post_id, native_id),
     )
+    return native_id
+ANALYTICS_FIELDS = ("views", "likes", "reposts", "replies", "bookmarks")
+NATIVE_SYNC_LIMIT = 10
 
 
-def upsert_analytics_rows(account: str, raw_items: list, profile_handle: str = ""):
-    now_iso = datetime.now(TZ).isoformat(timespec="seconds")
-    updated = 0
+def native_metrics_request(host: str, path: str, token: str) -> dict:
+    connection = http.client.HTTPSConnection(host, timeout=10)
+    try:
+        connection.request("GET", path, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        response = connection.getresponse()
+        if response.status == 404:
+            raise LookupError("未找到原生帖文")
+        if response.status != 200:
+            raise RuntimeError(f"平台 API 返回 HTTP {response.status}，请检查令牌、权限或帖文 ID")
+        return json.loads(response.read(1024 * 1024))
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        raise RuntimeError("平台数据接口暂时不可用") from error
+    finally:
+        connection.close()
+
+
+def fetch_native_post_metrics(platform: str, native_id: str, token: str) -> dict:
+    if platform == "x":
+        query = urlencode({"tweet.fields": "public_metrics"})
+        data = native_metrics_request("api.x.com", f"/2/tweets/{native_id}?{query}", token)
+        metrics = (data.get("data") or {}).get("public_metrics")
+        fields = dict(zip(ANALYTICS_FIELDS, ("impression_count", "like_count", "retweet_count", "reply_count", "bookmark_count")))
+    else:
+        query = urlencode({"metric": "views,likes,reposts,replies"})
+        data = native_metrics_request("graph.threads.com", f"/v1.0/{native_id}/insights?{query}", token)
+        metrics = {
+            item["name"]: item["values"][0].get("value")
+            for item in data.get("data", []) if item.get("name") and item.get("values")
+        }
+        fields = {field: field for field in ANALYTICS_FIELDS}
+    if not isinstance(metrics, dict) or not metrics:
+        raise LookupError("平台暂未返回这条帖文的可读指标")
+    return {
+        field: metric if type(metric := metrics.get(source)) is int and metric >= 0 else None
+        for field, source in fields.items()
+    }
+
+
+def sync_native_analytics(account: str, source) -> dict:
     with get_db() as conn:
-        posts = conn.execute(
-            "SELECT id, tweet_url, sha256, file_name, image_path, content, sent_at FROM posts WHERE account = ? AND tweet_url IS NOT NULL",
-            (account,),
+        rows = conn.execute(
+            """SELECT p.id, n.native_id FROM posts p JOIN native_post_metrics n ON n.post_id = p.id
+               WHERE p.account = ? AND p.platform = ? AND p.status = 'sent'
+               ORDER BY n.checked_at IS NOT NULL, n.checked_at, p.id DESC LIMIT ?""",
+            (account, source["platform"], NATIVE_SYNC_LIMIT),
         ).fetchall()
-        by_tid = {}
-        for r in posts:
-            m = re.search(r"/status/(\d+)", r["tweet_url"] or "")
-            if m:
-                by_tid[m.group(1)] = r
-
-        for item in raw_items:
-            tid = item["tweet_id"]
-            matched = by_tid.get(tid)
-            if not matched:
-                href = re.fullmatch(r"/([A-Za-z0-9_]+)/status/(\d+)", item.get("href", ""))
-                content = item.get("content", "").strip()
-                if not profile_handle or not href or href[1].casefold() != profile_handle.casefold() or href[2] != tid or not content:
-                    continue
-                try:
-                    sent_at = datetime.fromisoformat(item["sent_at"].replace("Z", "+00:00")).astimezone(TZ).isoformat(timespec="seconds")
-                except (KeyError, ValueError, AttributeError):
-                    continue
-                metrics = [parse_metric_num(item.get(key, "")) for key in ("views", "likes", "reposts", "replies", "bookmarks")]
-                existing = conn.execute(
-                    "SELECT id FROM tweet_analytics WHERE account = ? AND (tweet_url LIKE ? OR tweet_url LIKE ?) LIMIT 1",
-                    (account, "%/status/" + tid, "%/status/" + tid + "?%"),
-                ).fetchone()
-                if existing:
-                    conn.execute(
-                        """UPDATE tweet_analytics SET views = MAX(views, ?), likes = MAX(likes, ?),
-                           reposts = MAX(reposts, ?), replies = MAX(replies, ?), bookmarks = MAX(bookmarks, ?),
-                           fetched_at = ? WHERE id = ?""",
-                        (*metrics, now_iso, existing["id"]),
-                    )
-                else:
-                    conn.execute(
-                        """INSERT OR IGNORE INTO tweet_analytics
-                           (account, tweet_url, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (account, "https://x.com" + href[0], content, sent_at, *metrics, now_iso),
-                    )
-                updated += 1
-                continue
-            sha = matched["sha256"]
-            fname = matched["file_name"] or (Path(matched["image_path"]).name if matched["image_path"] else None)
-            if not sha and matched["image_path"]:
-                sha = compute_file_sha256_simple(Path(matched["image_path"]))
-                if sha:
-                    conn.execute("UPDATE posts SET sha256 = ?, file_name = ? WHERE id = ?", (sha, fname, matched["id"]))
-
-            views = parse_metric_num(item.get("views", ""))
-            likes = parse_metric_num(item.get("likes", ""))
-            reposts = parse_metric_num(item.get("reposts", ""))
-            replies = parse_metric_num(item.get("replies", ""))
-            bookmarks = parse_metric_num(item.get("bookmarks", ""))
-
-            conn.execute(
-                "UPDATE OR IGNORE tweet_analytics SET post_id = ? WHERE post_id IS NULL AND tweet_url = ?",
-                (matched["id"], matched["tweet_url"]),
-            )
-            conn.execute(
-                """INSERT INTO tweet_analytics (post_id, account, tweet_url, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(post_id) DO UPDATE SET
-                     sha256=COALESCE(excluded.sha256, tweet_analytics.sha256),
-                     file_name=COALESCE(excluded.file_name, tweet_analytics.file_name),
-                     views=MAX(tweet_analytics.views, excluded.views),
-                     likes=excluded.likes,
-                     reposts=excluded.reposts,
-                     replies=excluded.replies,
-                     bookmarks=excluded.bookmarks,
-                     fetched_at=excluded.fetched_at""",
-                (matched["id"], account, matched["tweet_url"], sha, fname, matched["content"], matched["sent_at"], views, likes, reposts, replies, bookmarks, now_iso),
-            )
-            updated += 1
-        conn.execute(
-            """INSERT OR IGNORE INTO planning_samples (analytics_id, views, interactions, observed_at)
-               SELECT id, views, likes + reposts + replies + bookmarks, fetched_at
-               FROM tweet_analytics WHERE account = ? AND views > 0
-               AND (unixepoch(fetched_at) - unixepoch(sent_at)) BETWEEN 86400 AND 259200""",
-            (account,),
-        )
-    return updated
+    if not rows:
+        raise HTTPException(status_code=400, detail="请先在数据分析中关联至少一条原生帖文")
+    updated = 0
+    errors = []
+    for row in rows:
+        now = datetime.now(TZ).isoformat(timespec="seconds")
+        with get_db() as conn:
+            marked = conn.execute(
+                "UPDATE native_post_metrics SET checked_at = ? WHERE post_id = ? AND native_id = ?",
+                (now, row["id"], row["native_id"]),
+            ).rowcount
+        if not marked:
+            continue
+        try:
+            metrics = fetch_native_post_metrics(source["platform"], row["native_id"], source["access_token"])
+        except LookupError as error:
+            errors.append(str(error))
+            continue
+        except RuntimeError as error:
+            errors.append(str(error))
+            break
+        now = datetime.now(TZ).isoformat(timespec="seconds")
+        with get_db() as conn:
+            updated += conn.execute(
+                """UPDATE native_post_metrics SET metrics = ?, fetched_at = ?
+                   WHERE post_id = ? AND native_id = ?""",
+                (json.dumps(metrics), now, row["id"], row["native_id"]),
+            ).rowcount
+    if not updated and errors:
+        raise HTTPException(status_code=502, detail=errors[0])
+    return {"status": "ok", "account": account, "updated": updated, "errors": errors, "source": source["platform"]}
 
 
 async def sync_account_analytics(account: str):
     acc = safe_account_name(account)
+    with get_db() as conn:
+        source = conn.execute("SELECT * FROM analytics_sources WHERE account = ?", (acc,)).fetchone()
+    if source and get_buffer_settings()["channel_platforms"].get(acc) == source["platform"]:
+        if native_analytics_lock.locked():
+            raise HTTPException(status_code=409, detail="官方指标同步正在进行，请稍后再试")
+        async with native_analytics_lock:
+            return await asyncio.to_thread(sync_native_analytics, acc, source)
     bsky_map = get_bsky_accounts()
     if acc in bsky_map:
         cfg = bsky_map[acc]
@@ -1337,10 +1446,10 @@ async def sync_account_analytics(account: str):
         updated = 0
         with get_db() as conn:
             local_posts = conn.execute(
-                "SELECT id, tweet_url, buffer_post_id, sha256, file_name, image_path, content, sent_at FROM posts WHERE account = ?",
+                "SELECT id, tweet_url, remote_post_id, sha256, file_name, image_path, content, sent_at FROM posts WHERE account = ? AND platform = 'bsky'",
                 (acc,),
             ).fetchall()
-            by_uri = {r["buffer_post_id"]: r for r in local_posts if r["buffer_post_id"]}
+            by_uri = {r["remote_post_id"]: r for r in local_posts if r["remote_post_id"]}
             for item in feed_res.get("feed") or []:
                 if item.get("reason"):
                     continue
@@ -1360,18 +1469,18 @@ async def sync_account_analytics(account: str):
                 matched = by_uri.get(uri)
                 if not matched and text:
                     for lp in local_posts:
-                        if (lp["content"] or "").strip() == text:
+                        if not lp["remote_post_id"] and (lp["content"] or "").strip() == text:
                             matched = lp
                             break
                 if matched:
                     sha = matched["sha256"]
                     fname = matched["file_name"] or (Path(matched["image_path"]).name if matched["image_path"] else None)
                     conn.execute(
-                        """INSERT INTO tweet_analytics (post_id, account, tweet_url, buffer_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
+                        """INSERT INTO tweet_analytics (post_id, account, tweet_url, remote_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                            ON CONFLICT(post_id) DO UPDATE SET
                              tweet_url=excluded.tweet_url,
-                             buffer_post_id=excluded.buffer_post_id,
+                             remote_post_id=excluded.remote_post_id,
                              sha256=COALESCE(excluded.sha256, tweet_analytics.sha256),
                              file_name=COALESCE(excluded.file_name, tweet_analytics.file_name),
                              likes=excluded.likes,
@@ -1382,7 +1491,7 @@ async def sync_account_analytics(account: str):
                         (matched["id"], acc, web_url, uri, sha, fname, matched["content"], matched["sent_at"] or rec.get("createdAt"), likes, reposts, replies, bookmarks, now_iso),
                     )
                 else:
-                    cur_row = conn.execute("SELECT id FROM tweet_analytics WHERE tweet_url = ? OR buffer_post_id = ?", (web_url, uri)).fetchone()
+                    cur_row = conn.execute("SELECT id FROM tweet_analytics WHERE tweet_url = ? OR (account = ? AND remote_post_id = ?)", (web_url, acc, uri)).fetchone()
                     if cur_row:
                         conn.execute(
                             "UPDATE tweet_analytics SET likes=?, reposts=?, replies=?, bookmarks=?, fetched_at=? WHERE id=?",
@@ -1390,7 +1499,7 @@ async def sync_account_analytics(account: str):
                         )
                     else:
                         conn.execute(
-                            "INSERT INTO tweet_analytics (account, tweet_url, buffer_post_id, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                            "INSERT INTO tweet_analytics (account, tweet_url, remote_post_id, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                             (acc, web_url, uri, text, rec.get("createdAt"), likes, reposts, replies, bookmarks, now_iso),
                         )
                 updated += 1
@@ -1400,6 +1509,7 @@ async def sync_account_analytics(account: str):
     if not bcfg["api_key"] or not bcfg["org_id"]:
         raise HTTPException(status_code=400, detail="请先在「Buffer API 设置」填写 API Key 并同步频道")
     channel_id = bcfg["channel_map"].get(acc)
+    platform = bcfg["channel_platforms"].get(acc, "x")
     if not channel_id:
         raise HTTPException(status_code=400, detail=f"账号 [{acc}] 未绑定 Buffer Channel ID")
 
@@ -1436,10 +1546,10 @@ async def sync_account_analytics(account: str):
     updated = 0
     with get_db() as conn:
         local_posts = conn.execute(
-            "SELECT id, buffer_post_id, sha256, file_name, image_path, content, sent_at FROM posts WHERE account = ?",
-            (acc,),
+            "SELECT id, remote_post_id, sha256, file_name, image_path, content, sent_at, tweet_url FROM posts WHERE account = ? AND platform = ?",
+            (acc, platform),
         ).fetchall()
-        by_bid = {r["buffer_post_id"]: r for r in local_posts if r["buffer_post_id"]}
+        by_bid = {r["remote_post_id"]: r for r in local_posts if r["remote_post_id"]}
 
         for node in all_nodes:
             bid = node["id"]
@@ -1457,7 +1567,7 @@ async def sync_account_analytics(account: str):
                 ntext = (node.get("text") or "").strip()
                 if ntext:
                     for lp in local_posts:
-                        if (lp["content"] or "").strip() == ntext:
+                        if not lp["remote_post_id"] and (lp["content"] or "").strip() == ntext:
                             matched = lp
                             break
 
@@ -1465,10 +1575,10 @@ async def sync_account_analytics(account: str):
                 sha = matched["sha256"]
                 fname = matched["file_name"] or (Path(matched["image_path"]).name if matched["image_path"] else None)
                 conn.execute(
-                    """INSERT INTO tweet_analytics (post_id, account, buffer_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
+                    """INSERT INTO tweet_analytics (post_id, account, remote_post_id, sha256, file_name, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(post_id) DO UPDATE SET
-                         buffer_post_id=excluded.buffer_post_id,
+                         remote_post_id=excluded.remote_post_id,
                          sha256=COALESCE(excluded.sha256, tweet_analytics.sha256),
                          file_name=COALESCE(excluded.file_name, tweet_analytics.file_name),
                          views=MAX(tweet_analytics.views, excluded.views),
@@ -1479,9 +1589,10 @@ async def sync_account_analytics(account: str):
                          fetched_at=excluded.fetched_at""",
                     (matched["id"], acc, bid, sha, fname, matched["content"], matched["sent_at"] or node.get("dueAt"), views, likes, reposts, replies, bookmarks, now_iso),
                 )
+                auto_link_native_post_id(conn, matched["id"], platform, matched["tweet_url"])
                 updated += 1
             else:
-                cur_row = conn.execute("SELECT id FROM tweet_analytics WHERE buffer_post_id = ?", (bid,)).fetchone()
+                cur_row = conn.execute("SELECT id FROM tweet_analytics WHERE account = ? AND remote_post_id = ?", (acc, bid)).fetchone()
                 if cur_row:
                     conn.execute(
                         "UPDATE tweet_analytics SET views=MAX(views, ?), likes=?, reposts=?, replies=?, bookmarks=?, fetched_at=? WHERE id=?",
@@ -1489,78 +1600,13 @@ async def sync_account_analytics(account: str):
                     )
                 else:
                     conn.execute(
-                        """INSERT INTO tweet_analytics (account, buffer_post_id, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
+                        """INSERT INTO tweet_analytics (account, remote_post_id, content, sent_at, views, likes, reposts, replies, bookmarks, fetched_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (acc, bid, node.get("text") or "", node.get("dueAt"), views, likes, reposts, replies, bookmarks, now_iso),
                     )
                 updated += 1
     return {"status": "ok", "account": acc, "updated": updated}
 
-
-
-async def delete_post_from_x_by_id(post_id: int):
-    async with publish_lock:
-        with get_db() as conn:
-            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-            if not row or not row["tweet_url"] or row["status"] == "deleted_on_x":
-                return
-
-        account = safe_account_name(row["account"])
-        auth_path = ACCOUNTS_DIR / f"{account}.json"
-        if not auth_path.exists():
-            with get_db() as conn:
-                conn.execute("UPDATE posts SET error_msg = ? WHERE id = ?", (f"缺少账号 [{account}] 会话，无法从 X 删除", post_id))
-            return
-
-        browser = None
-        try:
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--disable-blink-features=AutomationControlled"],
-                )
-                context = await browser.new_context(
-                    storage_state=str(auth_path),
-                    viewport={"width": 1280, "height": 800},
-                    locale="en-US",
-                )
-                page = await context.new_page()
-                await page.goto(row["tweet_url"], wait_until="domcontentloaded", timeout=45000)
-                await page.wait_for_timeout(3000)
-
-                try:
-                    items = await extract_metrics_from_page(page)
-                    upsert_analytics_rows(account, items)
-                except Exception:
-                    pass
-
-                caret = page.locator('article[data-testid="tweet"] [data-testid="caret"]').first
-                await caret.wait_for(state="visible", timeout=15000)
-                await caret.click()
-                await page.wait_for_timeout(600)
-
-                del_item = page.locator('[role="menuitem"]').filter(has_text=re.compile(r"Delete|删除", re.I)).first
-                await del_item.wait_for(state="visible", timeout=8000)
-                await del_item.click()
-                await page.wait_for_timeout(600)
-
-                confirm_btn = page.locator('[data-testid="confirmationSheetConfirm"]').first
-                await confirm_btn.wait_for(state="visible", timeout=8000)
-                await confirm_btn.click()
-                await page.wait_for_timeout(3000)
-                await context.storage_state(path=str(auth_path))
-
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE posts SET status = 'deleted_on_x', deleted_at = ?, error_msg = NULL WHERE id = ?",
-                    (datetime.now(TZ).isoformat(timespec="seconds"), post_id),
-                )
-        except Exception as e:
-            with get_db() as conn:
-                conn.execute("UPDATE posts SET error_msg = ? WHERE id = ?", (f"X 删帖失败: {str(e)[:300]}", post_id))
-        finally:
-            if browser:
-                await browser.close()
 
 
 async def run_watch_rule(rule_id: int, manual: bool = False):
@@ -1621,6 +1667,7 @@ async def run_watch_rule(rule_id: int, manual: bool = False):
                 library_caption = picked
 
         found = []
+        platform = publishing_platform(account)
         long_dir = resolve_long_video_dir()
         max_video_sec = get_max_video_seconds()
         for root_dir, subdirs, filenames in os.walk(folder):
@@ -1630,9 +1677,10 @@ async def run_watch_rule(rule_id: int, manual: bool = False):
                 if fname.startswith((".", "@", "#")):
                     continue
                 fp_obj = Path(root_dir) / fname
-                if fp_obj.suffix.lower() in MEDIA_EXTS:
+                suffix = fp_obj.suffix.lower()
+                if suffix in MEDIA_EXTS and not buffer_media_error(platform, suffix):
                     found.append(fp_obj)
-        candidates = sorted(found, key=lambda x: str(x).lower())
+        candidates = _order_watch_candidates_random(found, folder, rule_id, account)
 
         chosen = None
         chosen_fp = None
@@ -1700,10 +1748,10 @@ async def run_watch_rule(rule_id: int, manual: bool = False):
                 (account, chosen_fp, chosen.name, rel_chosen, now_dt.isoformat(timespec="seconds"), round(chosen_dur, 1) if chosen_dur is not None else None),
             )
             cur = conn.execute(
-                "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-                (account, (rule["queue_group"] if "queue_group" in rule.keys() and rule["queue_group"] else "默认队列"), text, str(chosen), chosen_fp, chosen.name, fire_dt.isoformat(timespec="seconds"), del_at, now_dt.isoformat(timespec="seconds")),
+                "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (account, (rule["queue_group"] if "queue_group" in rule.keys() and rule["queue_group"] else "默认队列"), text, str(chosen), chosen_fp, chosen.name, fire_dt.isoformat(timespec="seconds"), del_at, now_dt.isoformat(timespec="seconds"), platform),
             )
-            note = f"已取: {chosen.name} (指纹 {chosen_fp[:8]}){skip_msg}{cooldown_note or ''}"
+            note = f"已取: {chosen.name} (指纹 {chosen_fp[:8]}){skip_msg}{('；' + cooldown_note) if cooldown_note else ''}"
             if manual:
                 conn.execute("UPDATE watch_rules SET last_note = ? WHERE id = ?", (note, rule_id))
             else:
@@ -1801,6 +1849,14 @@ def release_weekly_posts(now: Optional[datetime] = None):
 async def lifespan(app: FastAPI):
     init_db()
     try:
+        (DATA_DIR / ".app-build").write_text(f"{APP_BUILD} {datetime.now(TZ).isoformat(timespec='seconds')}\n", encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        migrate_active_hours()
+    except Exception as exc:
+        print(f"[active hours migrate] {exc}")
+    try:
         normalize_account_case()
         latest = list_backups()
         if not latest or (datetime.now(TZ) - parse_iso(latest[0]["at"])) > timedelta(hours=24):
@@ -1816,22 +1872,315 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
 
 
-app = FastAPI(title="X Bot NAS", lifespan=lifespan)
+app = FastAPI(title="AutoSocial", lifespan=lifespan)
+ADMIN_USER = os.environ.get("AUTOSOCIAL_ADMIN_USER", "admin")
+ADMIN_PASSWORD = os.environ.get("AUTOSOCIAL_ADMIN_PASSWORD", "")
+ADMIN_PASSWORD_PATH = DATA_DIR / ".admin-password"
+PUBLIC_MEDIA_PATH = re.compile(r"/public-media/[a-f0-9]{32}")
+
+
+def get_admin_password() -> str:
+    try:
+        stored = ADMIN_PASSWORD_PATH.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    return ADMIN_PASSWORD
+
+
+def set_admin_password(password: str) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".admin-password-", dir=DATA_DIR)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(password + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_name, ADMIN_PASSWORD_PATH)
+        os.chmod(ADMIN_PASSWORD_PATH, 0o600)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+RBAC_MODULES = [
+    "overview", "manual", "watch", "text",
+    "queue", "history", "accounts", "analytics", "account-mgr", "settings", "users",
+]
+RBAC_MODULE_LABELS = {
+    "overview": "概览",
+    "manual": "新建发帖",
+    "watch": "自动取料",
+    "text": "文案库",
+    "queue": "发送队列",
+    "history": "历史记录",
+    "accounts": "账号实况",
+    "analytics": "数据分析",
+    "account-mgr": "账号管理",
+    "settings": "系统设置",
+    "users": "用户管理",
+}
+RBAC_ROLE_PRESETS = {
+    "admin": list(RBAC_MODULES),
+    "operator": ["overview", "manual", "watch", "text", "queue", "history", "accounts", "analytics"],
+    "viewer": ["overview", "watch", "text", "queue", "history", "accounts", "analytics"],
+}
+RBAC_ROLE_LABELS = {"admin": "管理员", "operator": "运营", "viewer": "只读"}
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2_sha256$200000${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, iters_s, salt_hex, dk_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iters_s))
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    except Exception:
+        return False
+
+
+def normalize_permissions(role: str, perms) -> list[str]:
+    if role == "admin":
+        return list(RBAC_MODULES)
+    if not isinstance(perms, list):
+        return list(RBAC_ROLE_PRESETS.get(role, RBAC_ROLE_PRESETS["viewer"]))
+    seen = set()
+    cleaned = []
+    for p in perms:
+        if isinstance(p, str) and p in RBAC_MODULES and p not in seen:
+            seen.add(p)
+            cleaned.append(p)
+    return cleaned
+
+
+def _row_to_user(row) -> dict:
+    role = row["role"] if row["role"] in RBAC_ROLE_PRESETS else "viewer"
+    try:
+        raw_perms = json.loads(row["permissions"] or "[]")
+    except Exception:
+        raw_perms = []
+    perms = normalize_permissions(role, raw_perms)
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "display_name": row["display_name"] or row["username"],
+        "role": role,
+        "role_label": RBAC_ROLE_LABELS.get(role, role),
+        "permissions": perms,
+        "enabled": bool(row["enabled"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "last_login_at": row["last_login_at"],
+        "is_admin": role == "admin",
+    }
+
+
+def sync_admin_user_password(password: str) -> None:
+    now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+    pw_hash = hash_password(password)
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM users WHERE username = ?", (ADMIN_USER,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, role = 'admin', permissions = ?, enabled = 1, updated_at = ? WHERE id = ?",
+                (pw_hash, json.dumps(RBAC_MODULES, ensure_ascii=False), now_iso, row["id"]),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO users (username, display_name, password_hash, role, permissions, enabled, created_at, updated_at)
+                   VALUES (?, ?, ?, 'admin', ?, 1, ?, ?)""",
+                (ADMIN_USER, "系统管理员", pw_hash, json.dumps(RBAC_MODULES, ensure_ascii=False), now_iso, now_iso),
+            )
+        conn.commit()
+
+
+def authenticate_user(username: str, password: str) -> Optional[dict]:
+    if not username:
+        return None
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        if row:
+            if not row["enabled"]:
+                return None
+            if verify_password(password, row["password_hash"]):
+                user = _row_to_user(row)
+                now = datetime.now(TZ)
+                should_touch = not row["last_login_at"]
+                if not should_touch:
+                    try:
+                        should_touch = (now - parse_iso(row["last_login_at"])).total_seconds() > 300
+                    except Exception:
+                        should_touch = True
+                if should_touch:
+                    conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now.isoformat(timespec="seconds"), row["id"]))
+                    conn.commit()
+                    user["last_login_at"] = now.isoformat(timespec="seconds")
+                return user
+            return None
+
+    # Bootstrap default admin user from AUTOSOCIAL_ADMIN_PASSWORD / .admin-password if not in DB yet
+    if username == ADMIN_USER:
+        admin_password = get_admin_password()
+        if admin_password and hmac.compare_digest(password.encode("utf-8"), admin_password.encode("utf-8")):
+            sync_admin_user_password(admin_password)
+            with get_db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE username = ?", (ADMIN_USER,)).fetchone()
+                if row and row["enabled"]:
+                    return _row_to_user(row)
+    return None
+
+
+def check_route_permission(user: dict, method: str, path: str) -> Optional[str]:
+    if user.get("role") == "admin":
+        return None
+    if not path.startswith("/api/"):
+        return None
+    if path in {"/api/me", "/api/me/password", "/api/summary"}:
+        return None
+
+    is_write = method not in {"GET", "HEAD", "OPTIONS"}
+    if user.get("role") == "viewer" and is_write:
+        return "只读角色无权执行修改操作"
+
+    perms = set(user.get("permissions") or [])
+    if path.startswith("/api/users"):
+        return None if ("users" in perms and not is_write) else "仅管理员可管理用户"
+    if path == "/api/admin-password":
+        return "仅管理员可修改系统管理员密码"
+    if (
+        path.startswith("/api/buffer-settings")
+        or path.startswith("/api/buffer-accounts")
+        or path.startswith("/api/analytics/sources")
+    ):
+        return None if (perms & {"account-mgr", "settings"}) else "当前账号没有「账号管理」权限"
+    if (
+        path.startswith("/api/system-settings")
+        or path == "/api/backups"
+        or path.startswith("/api/ai-settings")
+        or path.startswith("/api/media-settings")
+    ):
+        return None if "settings" in perms else "当前账号没有「系统设置」权限"
+    if path.startswith("/api/watch-rules") or path.startswith("/api/fingerprints"):
+        return None if "watch" in perms else "当前账号没有「自动取料」权限"
+    if path.startswith("/api/text-categories") or path.startswith("/api/text-assets"):
+        if is_write:
+            return None if "text" in perms else "当前账号没有「文案库」写入权限"
+        return None if (perms & {"text", "manual", "watch"}) else "当前账号没有「文案库」权限"
+    if path.startswith("/api/telegram"):
+        return None if (perms & {"manual", "watch", "account-mgr", "telegram"}) else "当前账号没有「Telegram」权限"
+    if path.startswith("/api/accounts/live"):
+        return None if "accounts" in perms else "当前账号没有「账号实况」权限"
+    if path.startswith("/api/accounts") or path.startswith("/api/bsky-accounts"):
+        if is_write:
+            return None if (perms & {"account-mgr", "accounts"}) else "当前账号没有「账号管理」权限"
+        return None if (perms & {"account-mgr", "accounts", "overview", "manual", "queue", "history", "analytics", "watch"}) else "当前账号没有账号读取权限"
+    if path.startswith("/api/history"):
+        return None if (perms & {"history", "overview"}) else "当前账号没有「历史记录」权限"
+    if (
+        path.startswith("/api/queue-groups")
+        or path.startswith("/api/weekly-slots")
+        or path == "/api/schedule/week"
+        or path.startswith("/api/posts")
+    ):
+        if is_write:
+            return None if (perms & {"manual", "queue", "history"}) else "当前账号没有发帖/队列修改权限"
+        return None if (perms & {"overview", "manual", "queue", "history", "watch"}) else "当前账号没有队列读取权限"
+    if (
+        path.startswith("/api/analytics")
+        or path.startswith("/api/ai/plan")
+        or path.startswith("/api/ai/takeover")
+        or path == "/api/planning-suggestions"
+    ):
+        if is_write:
+            if path.startswith("/api/ai/takeover"):
+                return None if (perms & {"accounts", "analytics"}) else "当前账号没有接管控制权限"
+            return None if "analytics" in perms else "当前账号没有「数据分析」操作权限"
+        return None if (perms & {"analytics", "overview", "accounts"}) else "当前账号没有「数据分析」权限"
+    if path in {"/api/nas-media", "/api/nas-media/thumb", "/api/nas-media/file", "/api/nas-mkdir"}:
+        return None if (perms & {"manual", "watch", "telegram", "settings"}) else "当前账号没有素材库权限"
+    return None
+
+
+@app.middleware("http")
+async def protect_admin(request: WebRequest, call_next):
+    if request.method in {"GET", "HEAD"} and PUBLIC_MEDIA_PATH.fullmatch(request.scope["path"]):
+        return await call_next(request)
+
+    admin_password = get_admin_password()
+    with get_db() as conn:
+        user_count = conn.execute("SELECT COUNT(*) FROM users WHERE enabled = 1").fetchone()[0]
+    if not admin_password and user_count == 0:
+        return JSONResponse({"detail": "Set AUTOSOCIAL_ADMIN_PASSWORD to enable administration."}, status_code=503)
+
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    username, password = "", ""
+    if scheme.lower() == "basic":
+        try:
+            raw = base64.b64decode(encoded, validate=True).decode("utf-8")
+            if ":" in raw:
+                username, password = raw.split(":", 1)
+        except Exception:
+            pass
+
+    user = authenticate_user(username, password)
+    if not user:
+        return JSONResponse(
+            {"detail": "Authentication required."},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="AutoSocial", charset="UTF-8"'},
+        )
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        try:
+            origin_host = urlsplit(origin).netloc if origin else None
+        except ValueError:
+            origin_host = ""
+        if request.headers.get("sec-fetch-site") == "cross-site" or (
+            origin_host is not None and origin_host != request.headers.get("host")
+        ):
+            return JSONResponse({"detail": "Cross-origin administration is forbidden."}, status_code=403)
+
+    request.state.user = user
+    denied = check_route_permission(user, request.method, request.scope["path"])
+    if denied:
+        return JSONResponse({"detail": denied}, status_code=403)
+
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.api_route("/public-media/{token}", methods=["GET", "HEAD"])
 def serve_public_media(token: str):
-    clean = re.sub(r"[^a-f0-9]", "", token.lower())
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise HTTPException(status_code=404, detail="媒体链接不存在")
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM media_tokens WHERE token = ?", (clean,)).fetchone()
+        row = conn.execute("SELECT * FROM media_tokens WHERE token = ?", (token,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="媒体链接不存在")
-    if row["expires_at"] < datetime.now(TZ).isoformat(timespec="seconds"):
+    if parse_iso(row["expires_at"]) <= datetime.now(TZ):
         raise HTTPException(status_code=410, detail="媒体链接已过期")
     fpath = Path(row["file_path"])
     if not fpath.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(fpath, media_type=row["mime_type"], filename=fpath.name)
+    return FileResponse(
+        fpath, media_type=row["mime_type"], filename=fpath.name,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/api/buffer-settings")
@@ -1845,6 +2194,7 @@ def api_get_buffer_settings():
         "org_id": cfg["org_id"],
         "public_media_base": cfg["public_media_base"],
         "channel_map": cfg["channel_map"],
+        "channel_platforms": cfg["channel_platforms"],
         "channel_owner": cfg["channel_owner"],
         "buffer_accounts": [
             {
@@ -1886,7 +2236,7 @@ def fetch_buffer_org_channels(api_key: str):
             raise HTTPException(status_code=400, detail="这个 Buffer 账号下没有 Organization")
         org = orgs[0]
         ch_data = buffer_graphql(
-            "query GetChannels($orgId: OrganizationId!) { channels(input: { organizationId: $orgId }) { id name displayName service isDisconnected isLocked } }",
+            "query GetChannels($orgId: OrganizationId!) { channels(input: { organizationId: $orgId }) { id name displayName service type isDisconnected isLocked } }",
             variables={"orgId": org["id"]},
             api_key=api_key,
         )
@@ -1895,18 +2245,35 @@ def fetch_buffer_org_channels(api_key: str):
     return org, ch_data.get("channels") or []
 
 
-def merge_buffer_channels(login_id: str, channels: list, channel_map: dict, owners: dict) -> list:
-    added = []
-    for ch in channels:
-        if ch.get("service") in ("twitter", "x"):
-            handle = (ch.get("name") or ch.get("displayName") or "").lstrip("@").strip()
-            if handle:
-                matched_key = next((k for k in channel_map.keys() if k.lower() == handle.lower()), None)
-                name = matched_key or handle
-                channel_map[name] = ch["id"]
-                owners[name] = login_id
-                added.append(name)
-    return added
+def merge_buffer_channels(login_id: str, channels: list, channel_map: dict, owners: dict, platforms: dict) -> list:
+    aliases_by_id = {cid: alias for alias, cid in channel_map.items()}
+    occupied = {alias.lower() for alias in channel_map} | {alias.lower() for alias in get_bsky_accounts()}
+    imported = []
+    for channel in channels:
+        platform = BUFFER_SERVICE_PLATFORMS.get(channel.get("service"))
+        channel_id = channel.get("id")
+        if not platform or not channel_id or (platform == "facebook" and channel.get("type") != "page"):
+            continue
+
+        alias = aliases_by_id.get(channel_id)
+        if alias is None:
+            handle = channel.get("name") or channel.get("displayName") or BUFFER_PLATFORM_NAMES[platform]
+            base = safe_account_name(handle)
+            alias = base if platform == "x" else f"{base}-{platform}"
+            if alias.lower() in occupied:
+                stem = alias
+                number = 2
+                while alias.lower() in occupied:
+                    alias = f"{stem}-{number}"
+                    number += 1
+            occupied.add(alias.lower())
+            aliases_by_id[channel_id] = alias
+            channel_map[alias] = channel_id
+
+        owners.setdefault(alias, login_id)
+        platforms[channel_id] = platform
+        imported.append(alias)
+    return list(dict.fromkeys(imported))
 
 
 @app.post("/api/buffer-settings/sync-channels")
@@ -1916,6 +2283,7 @@ def api_sync_buffer_channels():
         raise HTTPException(status_code=400, detail="请先保存 Buffer API Key")
     new_map = dict(cfg["channel_map"])
     owners = dict(cfg["channel_owner"])
+    platforms = dict(cfg["platform_by_channel"])
     extras = [dict(a) for a in cfg["extra_accounts"]]
     all_channels, results, org_id = [], [], cfg["org_id"]
     for login in cfg["buffer_accounts"]:
@@ -1924,17 +2292,17 @@ def api_sync_buffer_channels():
         except HTTPException as exc:
             results.append(f"{login.get('label') or login['id']}：{exc.detail}")
             continue
-        names = merge_buffer_channels(login["id"], channels, new_map, owners)
+        names = merge_buffer_channels(login["id"], channels, new_map, owners, platforms)
         all_channels.extend(channels)
-        results.append(f"{login.get('label') or login['id']}：{len(names)} 个 X 频道")
+        results.append(f"{login.get('label') or login['id']}：{len(names)} 个频道")
         if login["id"] == "main":
             org_id = org["id"]
         else:
             for e in extras:
                 if e["id"] == login["id"]:
                     e["org_id"], e["org_name"] = org["id"], org.get("name", "")
-    save_buffer_settings(org_id=org_id, channel_map=new_map)
-    save_buffer_logins(extras=extras, channel_owner=owners)
+    save_buffer_settings(org_id=org_id, channel_map=new_map, channel_owner=owners,
+                         platform_by_channel=platforms, extras=extras)
     return {"status": "ok", "org_id": org_id, "channels": all_channels, "channel_map": new_map, "summary": " · ".join(results)}
 
 
@@ -1950,7 +2318,6 @@ def api_add_buffer_account(payload: dict = Body(...)):
     org, channels = fetch_buffer_org_channels(api_key)
     if not cfg["buffer_accounts"]:
         # no primary login yet: this one becomes the primary
-        save_buffer_settings(api_key=api_key)
         login_id = "main"
         extras = [dict(a) for a in cfg["extra_accounts"]]
     else:
@@ -1961,9 +2328,13 @@ def api_add_buffer_account(payload: dict = Body(...)):
         }]
     new_map = dict(cfg["channel_map"])
     owners = dict(cfg["channel_owner"])
-    names = merge_buffer_channels(login_id, channels, new_map, owners)
-    save_buffer_settings(org_id=org["id"] if login_id == "main" else None, channel_map=new_map)
-    save_buffer_logins(extras=extras, channel_owner=owners)
+    platforms = dict(cfg["platform_by_channel"])
+    names = merge_buffer_channels(login_id, channels, new_map, owners, platforms)
+    save_buffer_settings(
+        api_key=api_key if login_id == "main" else None,
+        org_id=org["id"] if login_id == "main" else None,
+        channel_map=new_map, channel_owner=owners, platform_by_channel=platforms, extras=extras,
+    )
     return {"status": "ok", "id": login_id, "org_name": org.get("name", ""), "channels": names}
 
 
@@ -1981,19 +2352,17 @@ def api_delete_buffer_account(login_id: str):
     for n in removed:
         owners.pop(n, None)
         new_map.pop(n, None)
-    save_buffer_settings(channel_map=new_map)
-    save_buffer_logins(extras=extras, channel_owner=owners)
+    save_buffer_settings(channel_map=new_map, channel_owner=owners, extras=extras)
     return {"status": "deleted", "removed_channels": removed}
 
 
 @app.get("/health")
 def health():
-    accounts = sorted(p.stem for p in ACCOUNTS_DIR.glob("*.json"))
     return {
         "status": "ok",
-        "accounts": accounts,
         "nas_ready": NAS_ROOT.exists(),
         "now": datetime.now(TZ).isoformat(timespec="seconds"),
+        "tz": TZ.key,
     }
 
 
@@ -2036,6 +2405,39 @@ def list_nas_media(subpath: str = ""):
     return {"current": cur_rel, "parent": parent_rel, "dirs": dirs, "files": files}
 
 
+def _resolve_nas_media_file(subpath: str) -> tuple[Path, str]:
+    if not NAS_ROOT.exists():
+        raise HTTPException(status_code=404, detail="NAS 素材目录未挂载")
+    root_res = NAS_ROOT.resolve()
+    rel = subpath.strip().lstrip("/")
+    if not rel:
+        raise HTTPException(status_code=400, detail="缺少文件路径")
+    target = (root_res / rel).resolve()
+    if target == root_res or not target.is_relative_to(root_res):
+        raise HTTPException(status_code=400, detail="非法路径")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="找不到素材文件")
+    if target.suffix.lower() not in MEDIA_EXTS:
+        raise HTTPException(status_code=400, detail="不支持预览该文件类型")
+    return target, str(target.relative_to(root_res))
+
+
+@app.get("/api/nas-media/thumb")
+def nas_media_thumb(subpath: str):
+    target, rel = _resolve_nas_media_file(subpath)
+    st = target.stat()
+    key_raw = f"{rel}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+    cache_key = "nas_" + hashlib.sha256(key_raw).hexdigest()[:24]
+    return _serve_thumb_for_path(target, cache_key)
+
+
+@app.get("/api/nas-media/file")
+def nas_media_file(subpath: str):
+    target, _ = _resolve_nas_media_file(subpath)
+    mime, _ = mimetypes.guess_type(str(target))
+    return FileResponse(target, media_type=mime or "application/octet-stream")
+
+
 @app.post("/api/nas-mkdir")
 def nas_mkdir(payload: dict = Body(...)):
     root_res = NAS_ROOT.resolve()
@@ -2043,7 +2445,7 @@ def nas_mkdir(payload: dict = Body(...)):
     if parent != root_res and not parent.is_relative_to(root_res):
         raise HTTPException(status_code=400, detail="非法路径")
     if parent == root_res:
-        raise HTTPException(status_code=400, detail="请先进入一个共享文件夹（如 video），不能直接在 /volume1 根目录下新建")
+        raise HTTPException(status_code=400, detail="请先进入一个共享文件夹（如 video），不能直接在媒体根目录下新建")
     name = str(payload.get("name") or "").strip()
     if not name or len(name) > 100 or "/" in name or "\\" in name or name.startswith((".", "@", "#")) or name in ("..",):
         raise HTTPException(status_code=400, detail="文件夹名称无效")
@@ -2126,7 +2528,7 @@ def create_watch_rule(
         cur = conn.execute(
             """INSERT INTO watch_rules (account, nas_folder, caption_template, interval_hours, interval_value, interval_unit, next_run_at, jitter, delete_after_hours, del_jitter_minutes, schedule_mode, time_slots, active_start, active_end, queue_group, caption_category, enabled, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
-            (acc, rel, caption_template.replace("\r\n", "\n").strip(), mins_equiv, val, u, dt.isoformat(timespec="seconds"), max(0.0, jitter_minutes), max(0.0, delete_after_hours), max(0.0, del_jitter_minutes), mode, time_slots.strip(), active_start.strip() or "00:00", active_end.strip() or "23:59", (queue_group.strip() or "默认队列"), caption_category, datetime.now(TZ).isoformat(timespec="seconds")),
+            (acc, rel, caption_template.replace("\r\n", "\n").strip(), mins_equiv, val, u, dt.isoformat(timespec="seconds"), max(0.0, jitter_minutes), max(0.0, delete_after_hours), max(0.0, del_jitter_minutes), mode, time_slots.strip(), *account_window(acc), (queue_group.strip() or "默认队列"), caption_category, datetime.now(TZ).isoformat(timespec="seconds")),
         )
     return {"status": "ok", "id": cur.lastrowid}
 
@@ -2183,7 +2585,7 @@ def update_watch_rule(
             """UPDATE watch_rules
                SET account = ?, nas_folder = ?, caption_template = ?, interval_hours = ?, interval_value = ?, interval_unit = ?, next_run_at = ?, jitter = ?, delete_after_hours = ?, del_jitter_minutes = ?, schedule_mode = ?, time_slots = ?, active_start = ?, active_end = ?, queue_group = ?, caption_category = COALESCE(?, caption_category)
                WHERE id = ?""",
-            (acc, rel, caption_template.replace("\r\n", "\n").strip(), mins_equiv, val, u, dt.isoformat(timespec="seconds"), max(0.0, jitter_minutes), max(0.0, delete_after_hours), max(0.0, del_jitter_minutes), mode, time_slots.strip(), active_start.strip() or "00:00", active_end.strip() or "23:59", (queue_group.strip() or "默认队列"), caption_category, rule_id),
+            (acc, rel, caption_template.replace("\r\n", "\n").strip(), mins_equiv, val, u, dt.isoformat(timespec="seconds"), max(0.0, jitter_minutes), max(0.0, delete_after_hours), max(0.0, del_jitter_minutes), mode, time_slots.strip(), *account_window(acc), (queue_group.strip() or "默认队列"), caption_category, rule_id),
         )
     return {"status": "ok"}
 
@@ -2203,6 +2605,211 @@ def toggle_watch_rule(rule_id: int):
 async def run_watch_now(rule_id: int, background_tasks: BackgroundTasks):
     background_tasks.add_task(run_watch_rule, rule_id, True)
     return {"status": "queued"}
+
+
+def _order_watch_candidates_random(found: list[Path], folder: Path, rule_id: int, account: str) -> list[Path]:
+    seed = f"watch:{rule_id}:{account.lower()}"
+    return sorted(
+        found,
+        key=lambda p: hashlib.sha256(f"{seed}:{p.relative_to(folder)}".encode("utf-8", "ignore")).hexdigest(),
+    )
+
+
+def _collect_watch_candidates(folder: Path, platform: str, long_dir: Optional[Path], rule_id: int = 0, account: str = "") -> list[Path]:
+    found = []
+    for root_dir, subdirs, filenames in os.walk(folder):
+        subdirs[:] = sorted(
+            d for d in subdirs
+            if not d.startswith((".", "@", "#")) and d != "lost+found"
+            and not (long_dir and (Path(root_dir) / d).resolve() == long_dir)
+        )
+        for fname in sorted(filenames):
+            if fname.startswith((".", "@", "#")):
+                continue
+            fp_obj = Path(root_dir) / fname
+            suffix = fp_obj.suffix.lower()
+            if suffix in MEDIA_EXTS and not buffer_media_error(platform, suffix):
+                found.append(fp_obj)
+    return _order_watch_candidates_random(found, folder, rule_id, account)
+
+
+@app.get("/api/watch-rules/{rule_id}/preview-next")
+async def preview_watch_next(rule_id: int, offset: int = 0):
+    offset = max(0, int(offset))
+    with get_db() as conn:
+        rule = conn.execute("SELECT * FROM watch_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not rule:
+            raise HTTPException(status_code=404, detail="规则不存在")
+        account = safe_account_name(rule["account"])
+        used_fps = {
+            r["sha256"]
+            for r in conn.execute("SELECT sha256 FROM used_fingerprints WHERE account = ?", (account,)).fetchall()
+        }
+
+    root_res = NAS_ROOT.resolve()
+    folder = (root_res / rule["nas_folder"].strip().lstrip("/")).resolve()
+    if not folder.is_dir() or (folder != root_res and not folder.is_relative_to(root_res)):
+        raise HTTPException(status_code=404, detail="NAS 文件夹不存在或无权限")
+
+    platform = publishing_platform(account)
+    long_dir = resolve_long_video_dir()
+    max_video_sec = get_max_video_seconds()
+    candidates = await asyncio.to_thread(_collect_watch_candidates, folder, platform, long_dir, rule_id, account)
+
+    valid_seen = 0
+    picked = None
+    has_next = False
+    for p in candidates:
+        rel_path = str(p.relative_to(root_res))
+        fp = await asyncio.to_thread(compute_sha256_cached, p, rel_path)
+        if fp in used_fps:
+            continue
+        is_video = p.suffix.lower() in VIDEO_EXTS
+        dur = None
+        if is_video:
+            dur = await asyncio.to_thread(get_video_duration, p)
+            if dur is not None and dur > max_video_sec:
+                continue
+        if valid_seen == offset:
+            st = p.stat()
+            picked = {
+                "path": p,
+                "rel_path": rel_path,
+                "file_name": p.name,
+                "sha256": fp,
+                "size_mb": round(st.st_size / 1024 / 1024, 1),
+                "is_video": is_video,
+                "duration_sec": round(dur, 1) if dur is not None else None,
+            }
+            valid_seen += 1
+        elif valid_seen == offset + 1:
+            has_next = True
+            break
+        else:
+            valid_seen += 1
+
+    if not picked:
+        return {
+            "rule_id": rule_id,
+            "account": account,
+            "enabled": bool(rule["enabled"]),
+            "offset": offset,
+            "has_next": False,
+            "candidate": None,
+        }
+
+    now_dt = datetime.now(TZ)
+    category = rule["caption_category"]
+    caption_text = ""
+    cooldown_note = ""
+    if category:
+        with get_db() as conn:
+            lib_cap, cooldown_note = pick_library_caption(conn, account, category, now_dt)
+        caption_text = lib_cap if lib_cap is not None else ""
+    else:
+        caption_text = pick_watch_caption(rule["caption_template"], picked["path"].stem)
+
+    return {
+        "rule_id": rule_id,
+        "account": account,
+        "enabled": bool(rule["enabled"]),
+        "offset": offset,
+        "has_next": has_next,
+        "candidate": {
+            "rel_path": picked["rel_path"],
+            "file_name": picked["file_name"],
+            "sha256": picked["sha256"],
+            "size_mb": picked["size_mb"],
+            "is_video": picked["is_video"],
+            "duration_sec": picked["duration_sec"],
+            "caption": caption_text,
+            "cooldown_note": cooldown_note or "",
+        },
+    }
+
+
+@app.post("/api/watch-rules/{rule_id}/send-candidate")
+async def send_watch_candidate(rule_id: int, payload: dict = Body(...)):
+    rel_in = str(payload.get("rel_path") or "").strip().lstrip("/")
+    if not rel_in:
+        raise HTTPException(status_code=400, detail="缺少素材路径")
+    async with watch_lock:
+        with get_db() as conn:
+            rule = conn.execute("SELECT * FROM watch_rules WHERE id = ?", (rule_id,)).fetchone()
+            if not rule:
+                raise HTTPException(status_code=404, detail="规则不存在")
+
+        account = safe_account_name(rule["account"])
+        root_res = NAS_ROOT.resolve()
+        folder = (root_res / rule["nas_folder"].strip().lstrip("/")).resolve()
+        target = (root_res / rel_in).resolve()
+        if target == root_res or not target.is_relative_to(folder) or not target.is_file():
+            raise HTTPException(status_code=400, detail="素材不在该规则的监听目录内或文件不存在")
+        platform = publishing_platform(account)
+        suffix = target.suffix.lower()
+        if suffix not in MEDIA_EXTS or buffer_media_error(platform, suffix):
+            raise HTTPException(status_code=400, detail="当前平台不支持该素材格式")
+
+        rel_chosen = str(target.relative_to(root_res))
+        chosen_fp = await asyncio.to_thread(compute_sha256_cached, target, rel_chosen)
+        with get_db() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM used_fingerprints WHERE account = ? AND sha256 = ?",
+                (account, chosen_fp),
+            ).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="该素材已发过，请选择下一个")
+
+        chosen_dur = None
+        if suffix in VIDEO_EXTS:
+            chosen_dur = await asyncio.to_thread(get_video_duration, target)
+            max_video_sec = get_max_video_seconds()
+            if chosen_dur is not None and chosen_dur > max_video_sec:
+                raise HTTPException(status_code=400, detail=f"视频时长超出上限（{int(max_video_sec)} 秒）")
+
+        now_dt = datetime.now(TZ)
+        if "caption" in payload and payload.get("caption") is not None:
+            text = str(payload.get("caption")).replace("\r\n", "\n").strip()
+        else:
+            category = rule["caption_category"]
+            if category:
+                with get_db() as conn:
+                    lib_cap, _ = pick_library_caption(conn, account, category, now_dt)
+                text = lib_cap or ""
+            else:
+                text = pick_watch_caption(rule["caption_template"], target.stem)
+
+        del_at = calc_delete_at(
+            now_dt,
+            float(rule["delete_after_hours"] or 0),
+            float(rule["del_jitter_minutes"] if "del_jitter_minutes" in rule.keys() and rule["del_jitter_minutes"] is not None else 30),
+        )
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO used_fingerprints (account, sha256, file_name, rel_path, used_at, status, duration_sec) VALUES (?, ?, ?, ?, ?, 'sent', ?)",
+                (account, chosen_fp, target.name, rel_chosen, now_dt.isoformat(timespec="seconds"), round(chosen_dur, 1) if chosen_dur is not None else None),
+            )
+            cur = conn.execute(
+                "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (
+                    account,
+                    (rule["queue_group"] if "queue_group" in rule.keys() and rule["queue_group"] else "默认队列"),
+                    text,
+                    str(target),
+                    chosen_fp,
+                    target.name,
+                    now_dt.isoformat(timespec="seconds"),
+                    del_at,
+                    now_dt.isoformat(timespec="seconds"),
+                    platform,
+                ),
+            )
+            note = f"手动挑选发送: {target.name} (指纹 {chosen_fp[:8]})"
+            conn.execute("UPDATE watch_rules SET last_note = ? WHERE id = ?", (note, rule_id))
+            post_id = cur.lastrowid
+
+        asyncio.create_task(publish_post_by_id(post_id))
+        return {"status": "queued", "post_id": post_id, "file_name": target.name}
 
 
 @app.delete("/api/watch-rules/{rule_id}")
@@ -2247,6 +2854,182 @@ def save_system_settings(payload: dict = Body(...)):
     with get_db() as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('caption_cooldown_days', ?)", (f"{days:g}",))
     return get_system_settings()
+
+
+@app.post("/api/admin-password")
+def change_admin_password(payload: dict = Body(...)):
+    password = payload.get("new_password")
+    if not isinstance(password, str) or len(password) < 12 or len(password) > 1024:
+        raise HTTPException(status_code=400, detail="新密码长度须为 12–1024 个字符")
+    if password.strip() != password or "\n" in password or "\r" in password:
+        raise HTTPException(status_code=400, detail="密码不能包含首尾空格或换行")
+    try:
+        set_admin_password(password)
+        sync_admin_user_password(password)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="无法安全保存新密码") from exc
+    return {"status": "updated"}
+
+
+@app.get("/api/me")
+def api_get_me(request: WebRequest):
+    user = getattr(request.state, "user", None)
+    if not user:
+        raise HTTPException(status_code=401, detail="未登录")
+    return {
+        **user,
+        "role_presets": RBAC_ROLE_PRESETS,
+        "role_labels": RBAC_ROLE_LABELS,
+        "module_labels": RBAC_MODULE_LABELS,
+        "modules": RBAC_MODULES,
+    }
+
+
+@app.post("/api/me/password")
+def api_change_my_password(request: WebRequest, payload: dict = Body(...)):
+    user = getattr(request.state, "user", None)
+    if not user:
+        raise HTTPException(status_code=401, detail="未登录")
+    current_pw = payload.get("current_password") or ""
+    new_pw = payload.get("new_password") or ""
+    min_len = 12 if user["username"] == ADMIN_USER else 8
+    if not isinstance(new_pw, str) or len(new_pw) < min_len or len(new_pw) > 1024:
+        raise HTTPException(status_code=400, detail=f"新密码长度须为 {min_len}–1024 个字符")
+    if new_pw.strip() != new_pw or "\n" in new_pw or "\r" in new_pw:
+        raise HTTPException(status_code=400, detail="密码不能包含首尾空格或换行")
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if not row or not verify_password(current_pw, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="当前密码不正确")
+        now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+        conn.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(new_pw), now_iso, user["id"]))
+        conn.commit()
+    if user["username"] == ADMIN_USER:
+        set_admin_password(new_pw)
+    return {"status": "updated"}
+
+
+@app.get("/api/users")
+def api_list_users():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    return {
+        "users": [_row_to_user(r) for r in rows],
+        "role_presets": RBAC_ROLE_PRESETS,
+        "role_labels": RBAC_ROLE_LABELS,
+        "module_labels": RBAC_MODULE_LABELS,
+        "modules": RBAC_MODULES,
+    }
+
+
+@app.post("/api/users")
+def api_create_user(payload: dict = Body(...)):
+    username = (payload.get("username") or "").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{2,32}", username):
+        raise HTTPException(status_code=400, detail="用户名须为 2–32 位字母、数字或 _ . -")
+    display_name = (payload.get("display_name") or "").strip() or username
+    password = payload.get("password") or ""
+    if not isinstance(password, str) or len(password) < 8 or len(password) > 1024:
+        raise HTTPException(status_code=400, detail="密码长度须为 8–1024 个字符")
+    if password.strip() != password or "\n" in password or "\r" in password:
+        raise HTTPException(status_code=400, detail="密码不能包含首尾空格或换行")
+    role = (payload.get("role") or "viewer").strip()
+    if role not in RBAC_ROLE_PRESETS:
+        raise HTTPException(status_code=400, detail="无效的角色类型")
+    perms = normalize_permissions(role, payload.get("permissions"))
+    enabled = 1 if payload.get("enabled", True) else 0
+    now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+    with get_db() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=400, detail=f"用户名「{username}」已存在")
+        cur = conn.execute(
+            """INSERT INTO users (username, display_name, password_hash, role, permissions, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (username, display_name, hash_password(password), role, json.dumps(perms, ensure_ascii=False), enabled, now_iso, now_iso),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _row_to_user(row)
+
+
+@app.put("/api/users/{user_id}")
+def api_update_user(user_id: int, request: WebRequest, payload: dict = Body(...)):
+    actor = getattr(request.state, "user", None)
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        role = (payload.get("role") or row["role"]).strip()
+        if role not in RBAC_ROLE_PRESETS:
+            raise HTTPException(status_code=400, detail="无效的角色类型")
+        enabled = 1 if payload.get("enabled", bool(row["enabled"])) else 0
+        display_name = (payload.get("display_name") if payload.get("display_name") is not None else row["display_name"]).strip() or row["username"]
+        perms = normalize_permissions(role, payload.get("permissions") if "permissions" in payload else json.loads(row["permissions"] or "[]"))
+
+        if actor and actor["id"] == user_id and not enabled:
+            raise HTTPException(status_code=400, detail="不能停用当前登录的账号")
+        if actor and actor["id"] == user_id and role != "admin":
+            raise HTTPException(status_code=400, detail="不能降级当前登录的管理员账号")
+        if row["role"] == "admin" and (role != "admin" or not enabled):
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?",
+                (user_id,),
+            ).fetchone()[0]
+            if other_admins == 0:
+                raise HTTPException(status_code=400, detail="必须至少保留一个启用的管理员账号")
+
+        now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+        conn.execute(
+            "UPDATE users SET display_name = ?, role = ?, permissions = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            (display_name, role, json.dumps(perms, ensure_ascii=False), enabled, now_iso, user_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    return _row_to_user(updated)
+
+
+@app.post("/api/users/{user_id}/password")
+def api_reset_user_password(user_id: int, payload: dict = Body(...)):
+    password = payload.get("new_password") or ""
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        min_len = 12 if row["username"] == ADMIN_USER else 8
+        if not isinstance(password, str) or len(password) < min_len or len(password) > 1024:
+            raise HTTPException(status_code=400, detail=f"新密码长度须为 {min_len}–1024 个字符")
+        if password.strip() != password or "\n" in password or "\r" in password:
+            raise HTTPException(status_code=400, detail="密码不能包含首尾空格或换行")
+        now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+        conn.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(password), now_iso, user_id))
+        conn.commit()
+    if row["username"] == ADMIN_USER:
+        set_admin_password(password)
+    return {"status": "updated"}
+
+
+@app.delete("/api/users/{user_id}")
+def api_delete_user(user_id: int, request: WebRequest):
+    actor = getattr(request.state, "user", None)
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        if actor and actor["id"] == user_id:
+            raise HTTPException(status_code=400, detail="不能删除当前登录的账号")
+        if row["username"] == ADMIN_USER:
+            raise HTTPException(status_code=400, detail="系统主管理员账号不可删除")
+        if row["role"] == "admin" and row["enabled"]:
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?",
+                (user_id,),
+            ).fetchone()[0]
+            if other_admins == 0:
+                raise HTTPException(status_code=400, detail="必须至少保留一个启用的管理员账号")
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()
+    return {"status": "deleted"}
 
 
 @app.post("/api/backups")
@@ -2344,7 +3127,7 @@ def get_media_settings():
 def save_media_settings(payload: dict = Body(...)):
     rel = str(payload.get("long_video_dir") or "").strip().strip("/")
     if rel and not resolve_long_video_dir(rel):
-        raise HTTPException(status_code=400, detail="文件夹必须在 /volume1 下，且不能是 /volume1 本身")
+        raise HTTPException(status_code=400, detail="请选择媒体根目录下的子文件夹")
     try:
         sec = float(payload.get("max_video_seconds") or MAX_VIDEO_SECONDS)
     except (TypeError, ValueError):
@@ -2362,7 +3145,7 @@ def move_existing_long_videos():
     if not resolve_long_video_dir():
         raise HTTPException(status_code=400, detail="请先设置超长视频文件夹")
     if not os.access(NAS_ROOT, os.W_OK):
-        raise HTTPException(status_code=400, detail="容器对 /volume1 只有只读权限，需要重建一次后才能移动文件")
+        raise HTTPException(status_code=400, detail="媒体目录为只读，移动文件需要读写挂载")
     moved, failed = 0, []
     with get_db() as conn:
         rows = conn.execute("SELECT DISTINCT rel_path FROM used_fingerprints WHERE status = 'too_long'").fetchall()
@@ -2405,10 +3188,85 @@ def fetch_channels_live(force: bool = False):
     return channels, errors
 
 
+
+def normalize_account_tags(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = re.split(r"[,，;；\n]+", raw)
+    elif isinstance(raw, list):
+        parts = [str(x) for x in raw]
+    else:
+        return []
+    out = []
+    seen = set()
+    for p in parts:
+        t = p.strip().lstrip("#").strip()[:24]
+        if not t:
+            continue
+        k = t.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(t)
+        if len(out) >= 10:
+            break
+    return out
+
+
+def get_account_tags() -> dict[str, list[str]]:
+    raw = get_setting("account_tags", "{}")
+    try:
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned = {}
+    for k, v in data.items():
+        tags = normalize_account_tags(v)
+        if tags:
+            cleaned[str(k)] = tags
+    return cleaned
+
+
+def save_account_tags(mapping: dict[str, list[str]]):
+    cleaned = {}
+    for k, v in (mapping or {}).items():
+        tags = normalize_account_tags(v)
+        if tags:
+            cleaned[str(k)] = tags
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('account_tags', ?)",
+            (json.dumps(cleaned, ensure_ascii=False),),
+        )
+
+
+@app.put("/api/accounts/{name}/tags")
+def api_set_account_tags(name: str, payload: dict = Body(...)):
+    raw_name = (name or "").strip()
+    if raw_name.startswith("tg:"):
+        if not re.fullmatch(r"tg:(?:-?\d+|@[A-Za-z0-9_]{4,})", raw_name):
+            raise HTTPException(status_code=400, detail="无效的 Telegram 目标标识")
+        key = raw_name
+    else:
+        key = safe_account_name(raw_name)
+    tags = normalize_account_tags(payload.get("tags"))
+    tags_map = get_account_tags()
+    if tags:
+        tags_map[key] = tags
+    else:
+        tags_map.pop(key, None)
+    save_account_tags(tags_map)
+    return {"status": "ok", "account": key, "tags": tags}
+
+
 @app.get("/api/accounts/live")
 def accounts_live(refresh: int = 0):
     bcfg = get_buffer_settings()
-    names = sorted(set([p.stem for p in ACCOUNTS_DIR.glob("*.json")] + list(bcfg["channel_map"].keys())), key=str.lower)
+    tags_map = get_account_tags()
+    names = sorted(set(bcfg["channel_map"].keys()), key=str.lower)
     channels, errors = fetch_channels_live(bool(refresh))
     now = datetime.now(TZ)
     iso = lambda dt: dt.isoformat(timespec="seconds")
@@ -2438,6 +3296,7 @@ def accounts_live(refresh: int = 0):
             owner = bcfg["channel_owner"].get(acc, "main")
             items.append({
                 "name": acc,
+                "platform": bcfg["channel_platforms"].get(acc, "x"),
                 "buffer_channel_id": cid,
                 "buffer_account": next((a.get("label") or a["id"] for a in bcfg["buffer_accounts"] if a["id"] == owner), ""),
                 "channel": channels.get(cid) if cid else None,
@@ -2458,8 +3317,88 @@ def accounts_live(refresh: int = 0):
                 "daily": [{"date": d, "count": daily.get(d, 0)} for d in days],
                 "last_post": last_d,
                 "ai": ai_takeover_status(acc),
+                "tags": tags_map.get(acc, []),
             })
     return {"now": iso(now), "checked_at": datetime.fromtimestamp(_channel_live_cache["at"], TZ).isoformat(timespec="seconds"), "accounts": items}
+
+
+_bsky_profile_cache: dict[str, tuple[float, dict]] = {}
+_tg_avatar_miss_cache: dict[str, float] = {}
+
+
+def _bsky_profile_info(handle: str) -> dict:
+    import time as _time
+    import urllib.parse as _up
+    import urllib.request as _ur
+    h = (handle or '').strip().lstrip('@')
+    if not h:
+        return {'avatar': '', 'display_name': ''}
+    now = _time.time()
+    cached = _bsky_profile_cache.get(h)
+    if cached and now - cached[0] < 21600:
+        return cached[1]
+    info = {'avatar': '', 'display_name': ''}
+    try:
+        url = 'https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=' + _up.quote(h)
+        req = _ur.Request(url, headers={'User-Agent': 'AutoSocial/1.0'})
+        with _ur.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'ignore'))
+            info = {
+                'avatar': str(data.get('avatar') or '').strip(),
+                'display_name': str(data.get('displayName') or '').strip(),
+            }
+    except Exception:
+        pass
+    _bsky_profile_cache[h] = (now, info)
+    return info
+
+
+@app.get('/api/accounts/avatar/tg')
+def api_tg_account_avatar(chat_id: str):
+    import time as _time
+    import urllib.parse as _up
+    import urllib.request as _ur
+    cid = (chat_id or '').strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail='missing chat_id')
+    cache_file = THUMB_DIR / f'tg_ava_{hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]}.jpg'
+    now = _time.time()
+    if cache_file.exists() and now - cache_file.stat().st_mtime < 86400:
+        return FileResponse(cache_file, media_type='image/jpeg', headers={'Cache-Control': 'max-age=86400'})
+    miss_at = _tg_avatar_miss_cache.get(cid, 0.0)
+    if now - miss_at < 600:
+        raise HTTPException(status_code=404, detail='no avatar')
+    token = get_setting('tg_bot_token', '')
+    if not token:
+        raise HTTPException(status_code=404, detail='no token')
+    try:
+        u1 = f'{TG_API}/bot{token}/getChat?chat_id=' + _up.quote(cid)
+        with _ur.urlopen(u1, timeout=5) as r1:
+            d1 = json.loads(r1.read().decode('utf-8', 'ignore'))
+        fid = (((d1.get('result') or {}).get('photo') or {}).get('small_file_id') or '').strip()
+        if not fid:
+            _tg_avatar_miss_cache[cid] = now
+            raise HTTPException(status_code=404, detail='no photo')
+        u2 = f'{TG_API}/bot{token}/getFile?file_id=' + _up.quote(fid)
+        with _ur.urlopen(u2, timeout=5) as r2:
+            d2 = json.loads(r2.read().decode('utf-8', 'ignore'))
+        fpath = ((d2.get('result') or {}).get('file_path') or '').strip()
+        if not fpath:
+            _tg_avatar_miss_cache[cid] = now
+            raise HTTPException(status_code=404, detail='no file_path')
+        u3 = f'{TG_API}/file/bot{token}/{fpath}'
+        with _ur.urlopen(u3, timeout=8) as r3:
+            raw = r3.read()
+        if not raw:
+            raise HTTPException(status_code=404, detail='empty photo')
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file.write_bytes(raw)
+        return FileResponse(cache_file, media_type='image/jpeg', headers={'Cache-Control': 'max-age=86400'})
+    except HTTPException:
+        raise
+    except Exception:
+        _tg_avatar_miss_cache[cid] = now
+        raise HTTPException(status_code=404, detail='avatar fetch failed')
 
 
 @app.get("/api/accounts")
@@ -2470,23 +3409,38 @@ def list_accounts():
             counts.setdefault(r["account"], {})[r["status"]] = r["c"]
     bcfg = get_buffer_settings()
     bsky_map = get_bsky_accounts()
-    all_names = sorted(set([p.stem for p in ACCOUNTS_DIR.glob("*.json")] + list(bcfg["channel_map"].keys()) + list(bsky_map.keys())))
+    tags_map = get_account_tags()
+    try:
+        live_channels, _ = fetch_channels_live(False)
+    except Exception:
+        live_channels = {}
+    all_names = sorted(set(list(bcfg["channel_map"].keys()) + list(bsky_map.keys())))
     items = []
     for acc_name in all_names:
-        p = ACCOUNTS_DIR / f"{acc_name}.json"
         is_bsky = acc_name in bsky_map
-        st_mtime = p.stat().st_mtime if p.exists() else datetime.now(TZ).timestamp()
+        st_mtime = datetime.now(TZ).timestamp()
         c = counts.get(acc_name, {})
+        cid = "" if is_bsky else bcfg["channel_map"].get(acc_name, "")
+        ch_live = live_channels.get(cid) if cid else None
+        bsky_info = _bsky_profile_info(bsky_map[acc_name]["handle"]) if is_bsky else {}
+        avatar_url = bsky_info.get("avatar", "") if is_bsky else ((ch_live or {}).get("avatar") or "")
+        display_name = bsky_info.get("display_name", "") if is_bsky else ((ch_live or {}).get("displayName") or "")
+        ext_link = "" if is_bsky else ((ch_live or {}).get("externalLink") or "")
         items.append({
             "name": acc_name,
-            "platform": "bsky" if is_bsky else "x",
+            "display_name": display_name,
+            "platform": "bsky" if is_bsky else bcfg["channel_platforms"].get(acc_name, "x"),
+            "connector": "atproto" if is_bsky else "buffer",
             "bsky_handle": bsky_map[acc_name]["handle"] if is_bsky else "",
             "bsky_self_label": bsky_map[acc_name].get("self_label", "") if is_bsky else "",
-            "buffer_channel_id": "" if is_bsky else bcfg["channel_map"].get(acc_name, ""),
+            "buffer_channel_id": cid,
             "buffer_account": "" if is_bsky else next((a.get("label") or a["id"] for a in bcfg["buffer_accounts"] if a["id"] == bcfg["channel_owner"].get(acc_name, "main")), ""),
+            "avatar": avatar_url,
+            "external_link": ext_link,
             "updated_at": (bsky_map[acc_name].get("updated_at") if is_bsky else datetime.fromtimestamp(st_mtime, TZ).isoformat(timespec="seconds")),
             "pending": c.get("pending", 0),
             "sent": c.get("sent", 0),
+            "tags": tags_map.get(acc_name, []),
         })
     return items
 
@@ -2516,6 +3470,8 @@ async def api_add_bsky_account(payload: dict = Body(...)):
     if not handle or not app_password:
         raise HTTPException(status_code=400, detail="请填写 Bluesky Handle 和 App Password")
     acc_name = safe_account_name(raw_name or handle.split(".")[0])
+    if any(name.lower() == acc_name.lower() for name in get_buffer_settings()["channel_map"]):
+        raise HTTPException(status_code=409, detail="该账号别名已用于 Buffer 频道")
     try:
         sess = await asyncio.to_thread(bsky_create_session, handle, app_password, pds_url)
     except Exception as e:
@@ -2526,6 +3482,8 @@ async def api_add_bsky_account(payload: dict = Body(...)):
     if lbl not in ("", "porn", "sexual", "nudity", "graphic-media"):
         lbl = "sexual"
     bsky_map[acc_name] = {
+        "platform": "bsky",
+        "connector": "atproto",
         "handle": sess.get("handle") or handle,
         "app_password": app_password,
         "pds_url": sess.get("_pds_url") or pds_url,
@@ -2553,15 +3511,20 @@ def api_rename_account(old_name: str, payload: dict = Body(...)):
     ch_map = dict(bcfg["channel_map"])
     ch_owner = dict(bcfg.get("channel_owner") or {})
 
-    existing = set(bsky_map.keys()) | set(ch_map.keys()) | {f.stem for f in ACCOUNTS_DIR.glob("*.json")}
+    existing = set(bsky_map.keys()) | set(ch_map.keys())
     if old_acc not in existing:
         raise HTTPException(status_code=404, detail=f"账号 [{old_acc}] 不存在")
-    if new_acc in existing:
+    if any(alias != old_acc and alias.lower() == new_acc.lower() for alias in existing):
         raise HTTPException(status_code=400, detail=f"目标别名 [{new_acc}] 已存在，请换一个名称")
 
     if old_acc in bsky_map:
         bsky_map[new_acc] = bsky_map.pop(old_acc)
         save_bsky_accounts(bsky_map)
+
+    tags_map = get_account_tags()
+    if old_acc in tags_map:
+        tags_map[new_acc] = tags_map.pop(old_acc)
+        save_account_tags(tags_map)
 
     if old_acc in ch_map:
         ch_map[new_acc] = ch_map.pop(old_acc)
@@ -2571,14 +3534,8 @@ def api_rename_account(old_name: str, payload: dict = Body(...)):
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_map', ?)", (json.dumps(ch_map, ensure_ascii=False),))
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_owner', ?)", (json.dumps(ch_owner, ensure_ascii=False),))
 
-    old_json = ACCOUNTS_DIR / f"{old_acc}.json"
-    if old_json.exists():
-        old_json.rename(ACCOUNTS_DIR / f"{new_acc}.json")
-    old_prof = ACCOUNTS_DIR / f"{old_acc}.profile"
-    if old_prof.exists():
-        old_prof.rename(ACCOUNTS_DIR / f"{new_acc}.profile")
-
     with get_db() as conn:
+        conn.execute("UPDATE analytics_sources SET account = ? WHERE account = ?", (new_acc, old_acc))
         for tbl in ("posts", "watch_rules", "used_fingerprints", "tweet_analytics", "weekly_slots", "planning_samples"):
             try:
                 conn.execute(f"UPDATE {tbl} SET account = ? WHERE account = ?", (new_acc, old_acc))
@@ -2613,20 +3570,6 @@ def api_delete_bsky_account(name: str):
     return {"status": "deleted"}
 
 
-@app.post("/api/accounts")
-async def upsert_account(name: str = Form(...), file: UploadFile = File(...)):
-    acc = safe_account_name(name)
-    raw = await file.read()
-    try:
-        data = json.loads(raw.decode("utf-8"))
-        if "cookies" not in data:
-            raise ValueError("缺少 cookies 字段")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"无效的 auth.json: {e}")
-    (ACCOUNTS_DIR / f"{acc}.json").write_bytes(raw)
-    return {"status": "ok", "name": acc}
-
-
 @app.delete("/api/accounts/{name}")
 def delete_account(name: str):
     acc = safe_account_name(name)
@@ -2649,19 +3592,17 @@ def delete_account(name: str):
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('buffer_channel_owner', ?)", (json.dumps(ch_owner, ensure_ascii=False),))
         removed = True
 
-    target = ACCOUNTS_DIR / f"{acc}.json"
-    if target.exists():
-        target.unlink()
-        removed = True
-    prof = ACCOUNTS_DIR / f"{acc}.profile"
-    if prof.exists():
-        prof.unlink()
-
     if not removed:
         raise HTTPException(status_code=404, detail="账号不存在")
 
+    tags_map = get_account_tags()
+    if acc in tags_map:
+        tags_map.pop(acc, None)
+        save_account_tags(tags_map)
+
     with get_db() as conn:
         conn.execute("UPDATE watch_rules SET enabled = 0 WHERE account = ?", (acc,))
+        conn.execute("DELETE FROM analytics_sources WHERE account = ?", (acc,))
     return {"status": "deleted"}
 
 
@@ -2677,7 +3618,7 @@ def get_summary():
         fps = conn.execute("SELECT account, status, COUNT(*) as c FROM used_fingerprints GROUP BY account, status").fetchall()
         anas = conn.execute("SELECT account, SUM(views) as v, SUM(likes) as l FROM tweet_analytics GROUP BY account").fetchall()
 
-    acc_names = sorted(set([p.stem for p in ACCOUNTS_DIR.glob("*.json")] + [r["account"] for r in posts]))
+    acc_names = sorted(set(known_account_names() + [r["account"] for r in posts]))
     by_acc = {
         a: {"account": a, "today_sent": 0, "d7_sent": 0, "total_sent": 0, "pending": 0, "failed": 0, "deleted_on_x": 0, "fp_used": 0, "fp_long": 0, "views": 0, "likes": 0}
         for a in acc_names
@@ -3167,6 +4108,7 @@ def ai_plan(payload: dict = Body(...)):
     account = str(payload.get("account") or "").strip()
     if not account:
         raise HTTPException(status_code=400, detail="请选择账号")
+    platform = publishing_platform(account)
     days = max(1, min(int(payload.get("days") or 3), 7))
     per_day = max(1, min(int(payload.get("per_day") or 4), 20))
     category = str(payload.get("category") or "")
@@ -3223,7 +4165,7 @@ def ai_plan(payload: dict = Body(...)):
         if last_media.get(sha) and last_media[sha] > cutoff:
             continue
         path = find_media_by_sha(sha)
-        if not path:
+        if not path or buffer_media_error(platform, path.suffix.lower()):
             continue
         cands.append({"sha": sha, "file_name": m["file_name"] or path.name, "posts": m["n"],
                       "avg_views": round(m["views"] / max(m["n"], 1)), "best_views": m["best"],
@@ -3254,7 +4196,7 @@ def ai_plan(payload: dict = Body(...)):
             if len(fresh) >= 12:
                 break
             rel = str(fpath.relative_to(root_res))
-            if rel in used_paths:
+            if rel in used_paths or buffer_media_error(platform, fpath.suffix.lower()):
                 continue
             sha = compute_sha256_cached(fpath, rel)
             if sha in used_shas or sha in media or any(f["sha"] == sha for f in fresh):
@@ -3308,15 +4250,15 @@ def ai_plan(payload: dict = Body(...)):
                    **{k: v for k, v in c.items() if k not in ("sha", "fresh")}} for i, c in enumerate(cands)]
     total = days * per_day
     result = request_ai(
-        "你是 X(Twitter) 运营分析师。根据这个账号的历史数据，找出表现最好的素材和发帖时间，然后安排未来的发帖排期。"
+        "你是社交媒体运营分析师。根据这个账号的历史数据，找出表现最好的素材和发帖时间，然后安排未来的发帖排期。"
         "只返回 JSON。要求："
-        f"1) 在 {start.strftime('%Y-%m-%d %H:%M')} 到 {end.strftime('%Y-%m-%d %H:%M')}（新加坡时间）之间安排大约 {total} 条，每天约 {per_day} 条；"
+        f"1) 在 {start.strftime('%Y-%m-%d %H:%M')} 到 {end.strftime('%Y-%m-%d %H:%M')}（{TZ.key} 时区）之间安排大约 {total} 条，每天约 {per_day} 条；"
         "2) 时间优先放在历史平均浏览和互动率高的星期/小时，同一天两条至少间隔 60 分钟，并尽量避开 busy 列表里已有的时间前后 30 分钟；"
         "3) media_id 只能从 media 列表里选，同一个素材在这次排期里最多用一次；发过的素材优先选平均浏览和互动率高的，新素材可以穿插使用，让账号保持新鲜感；"
         "4) caption_id 从 captions 列表里选与素材匹配的文案，同一条文案最多用一次；新素材必须选 captions 里的文案；发过的素材如果没有合适的文案，填 -1 表示沿用它以前表现最好的文案；"
         "5) reason 用一句中文说明为什么选这个时间和素材；summary 用 3～5 句中文总结这个账号的最佳素材特征和最佳时段；"
         "6) 时间格式 YYYY-MM-DD HH:MM。",
-        {"account": account, "now": now.strftime("%Y-%m-%d %H:%M %A"), "time_stats": time_stats[:168],
+        {"account": account, "platform": platform, "now": now.strftime("%Y-%m-%d %H:%M %A"), "time_stats": time_stats[:168],
          "media": media_list, "captions": [{k: c[k] for k in ("id", "text", "past_views", "past_posts")} for c in caps],
          "busy": busy[:200]},
         schema={
@@ -3383,6 +4325,7 @@ def ai_plan_apply(payload: dict = Body(...)):
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="没有要加入的排期")
     jitter = max(0.0, min(float(payload.get("jitter_minutes") or 0), 60))
+    platform = publishing_platform(acc)
     takeover = bool(payload.get("takeover", True))
     now = datetime.now(TZ)
     added, errors = 0, []
@@ -3394,6 +4337,10 @@ def ai_plan_apply(payload: dict = Body(...)):
             if not path:
                 errors.append(f"{it.get('file_name') or sha[:8]}：素材文件找不到")
                 continue
+            media_error = buffer_media_error(platform, path.suffix.lower())
+            if media_error:
+                errors.append(f"{path.name}：{media_error}")
+                continue
             t = parse_iso(it.get("at"))
             if not t or t < now:
                 errors.append(f"{path.name}：时间无效或已过去")
@@ -3401,8 +4348,8 @@ def ai_plan_apply(payload: dict = Body(...)):
             if jitter:
                 t += timedelta(seconds=random.randint(0, int(jitter * 60)))
             conn.execute(
-                "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, status, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 'ai_plan')",
-                (acc, grp, _clean_text(it.get("content")), str(path), sha, path.name, t.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")))
+                "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, status, created_at, origin, platform) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 'ai_plan', ?)",
+                (acc, grp, _clean_text(it.get("content")), str(path), sha, path.name, t.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"), platform))
             rel = str(path.resolve().relative_to(NAS_ROOT.resolve())) if path.resolve().is_relative_to(NAS_ROOT.resolve()) else path.name
             conn.execute(
                 "INSERT OR IGNORE INTO used_fingerprints (account, sha256, file_name, rel_path, used_at, status) VALUES (?, ?, ?, ?, ?, 'sent')",
@@ -3491,19 +4438,98 @@ def planning_suggestions(account: str, queue_group: str, explain: bool = False):
     return rankings
 
 
+@app.get("/api/analytics/sources")
+def analytics_sources():
+    accounts = get_buffer_settings()["channel_platforms"]
+    with get_db() as conn:
+        connected = {r["account"]: r["platform"] for r in conn.execute("SELECT account, platform FROM analytics_sources")}
+    return [
+        {"account": account, "platform": platform, "connected": connected.get(account) == platform}
+        for account, platform in sorted(accounts.items()) if platform in DIRECT_ANALYTICS_PLATFORMS
+    ]
+
+
+@app.put("/api/analytics/sources/{account}")
+def save_analytics_source(account: str, payload: dict = Body(...)):
+    acc = safe_account_name(account)
+    platform = get_buffer_settings()["channel_platforms"].get(acc)
+    if platform not in DIRECT_ANALYTICS_PLATFORMS:
+        raise HTTPException(status_code=400, detail="该账号暂不支持官方指标直连")
+    token = str(payload.get("access_token") or "").strip()
+    if not re.fullmatch(r"[!-~]{10,4096}", token):
+        raise HTTPException(status_code=400, detail="请填写有效的访问令牌")
+    with get_db() as conn:
+        conn.execute("INSERT OR REPLACE INTO analytics_sources VALUES (?, ?, ?)", (acc, platform, token))
+    return {"account": acc, "platform": platform, "connected": True}
+
+
+@app.delete("/api/analytics/sources/{account}")
+def remove_analytics_source(account: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM analytics_sources WHERE account = ?", (safe_account_name(account),))
+    return {"status": "disconnected"}
+
+
+@app.put("/api/analytics/posts/{post_id}/native-id")
+def link_native_analytics_post(post_id: int, payload: dict = Body(...)):
+    value = str(payload.get("native_id") or "").strip()
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT account, platform, status FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not row or row["status"] != "sent":
+            raise HTTPException(status_code=404, detail="找不到已发送的帖文")
+        platform = row["platform"]
+        if platform not in DIRECT_ANALYTICS_PLATFORMS:
+            raise HTTPException(status_code=400, detail="该平台暂不支持关联原生帖文")
+        if platform == "x":
+            url = re.fullmatch(r"https://(?:www\.)?(?:x\.com|twitter\.com)/[^/]+/status/(\d+)(?:[/?#].*)?", value)
+            if url:
+                value = url.group(1)
+        if not re.fullmatch(r"[0-9]{1,32}", value):
+            raise HTTPException(status_code=400, detail="请填写平台原生帖文 ID" if platform == "threads" else "请填写 X 帖文链接或数字 ID")
+        conn.execute(
+            """INSERT INTO native_post_metrics (post_id, native_id) VALUES (?, ?)
+               ON CONFLICT(post_id) DO UPDATE SET native_id = excluded.native_id, metrics = NULL, fetched_at = NULL, checked_at = NULL
+               WHERE native_post_metrics.native_id != excluded.native_id""",
+            (post_id, value),
+        )
+    return {"native_id": value}
+
+
 @app.get("/api/analytics")
 def get_analytics(account: str = ""):
+    query = """SELECT a.*, COALESCE(p.platform, CASE WHEN a.remote_post_id LIKE 'at://%' THEN 'bsky' END) AS platform,
+                      n.native_id, n.metrics AS native_metrics, n.fetched_at AS native_fetched_at
+               FROM tweet_analytics a LEFT JOIN posts p ON p.id = a.post_id
+               LEFT JOIN native_post_metrics n ON n.post_id = a.post_id"""
     with get_db() as conn:
-        if account:
-            rows = conn.execute(
-                "SELECT * FROM tweet_analytics WHERE account = ? ORDER BY (likes*3 + reposts*4 + replies*3 + bookmarks*2 + views*0.01) DESC, id DESC",
-                (safe_account_name(account),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM tweet_analytics ORDER BY (likes*3 + reposts*4 + replies*3 + bookmarks*2 + views*0.01) DESC, id DESC"
-            ).fetchall()
-    return [dict(r) for r in rows]
+        rows = conn.execute(
+            query + (" WHERE a.account = ?" if account else ""),
+            (safe_account_name(account),) if account else (),
+        ).fetchall()
+    results = []
+    for raw in rows:
+        row = dict(raw)
+        native = row.pop("native_metrics")
+        native_time = row.pop("native_fetched_at")
+        row["metrics_source"] = "bluesky" if row["platform"] == "bsky" else "buffer"
+        if row["platform"] == "bsky":
+            # The author feed does not report impressions or bookmarks.
+            row["views"] = None
+            row["bookmarks"] = None
+        if native is not None:
+            row.update(json.loads(native))
+            row["metrics_source"] = row["platform"]
+            row["fetched_at"] = native_time
+        elif not row["remote_post_id"] or (row["fetched_at"] == row["sent_at"] and not any(row[name] for name in ANALYTICS_FIELDS)):
+            row.update(dict.fromkeys(ANALYTICS_FIELDS))
+            row["metrics_source"] = None
+            row["fetched_at"] = None
+        results.append(row)
+    return sorted(results, key=lambda row: (
+        sum((row[field] or 0) * weight for field, weight in zip(ANALYTICS_FIELDS, (0.01, 3, 4, 3, 2))),
+        row["id"],
+    ), reverse=True)
 
 
 def find_media_by_sha(sha: str) -> Optional[Path]:
@@ -3532,15 +4558,12 @@ def find_media_by_sha(sha: str) -> Optional[Path]:
     return None
 
 
-@app.get("/api/media/{sha}/thumb")
-def media_thumb(sha: str):
-    thumb = THUMB_DIR / f"{sha}.jpg"
+def _serve_thumb_for_path(src: Path, cache_key: str) -> FileResponse:
+    safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", cache_key)
+    thumb = THUMB_DIR / f"{safe_key}.jpg"
     if not thumb.exists():
-        src = find_media_by_sha(sha)
-        if not src:
-            raise HTTPException(status_code=404, detail="找不到素材文件")
         is_video = src.suffix.lower() in VIDEO_EXTS
-        tmp = THUMB_DIR / f".{sha}.{uuid.uuid4().hex[:6]}.jpg"
+        tmp = THUMB_DIR / f".{safe_key}.{uuid.uuid4().hex[:6]}.jpg"
         for seek in (["-ss", "1"] if is_video else []), []:
             try:
                 subprocess.run(
@@ -3559,11 +4582,53 @@ def media_thumb(sha: str):
     return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "max-age=604800"})
 
 
+def _resolve_post_media(post_id: int) -> tuple[Path, str]:
+    with get_db() as conn:
+        row = conn.execute("SELECT sha256, image_path FROM posts WHERE id = ?", (post_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    sha = (row["sha256"] or "").strip()
+    if sha:
+        src = find_media_by_sha(sha)
+        if src and src.is_file():
+            return src, sha
+    img_path = (row["image_path"] or "").strip()
+    if img_path:
+        p = Path(img_path)
+        if p.is_file():
+            return p, sha or f"post_{post_id}_{int(p.stat().st_mtime)}"
+    raise HTTPException(status_code=404, detail="找不到素材文件")
+
+
+@app.get("/api/media/{sha}/thumb")
+def media_thumb(sha: str):
+    thumb = THUMB_DIR / f"{sha}.jpg"
+    if thumb.exists():
+        return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "max-age=604800"})
+    src = find_media_by_sha(sha)
+    if not src:
+        raise HTTPException(status_code=404, detail="找不到素材文件")
+    return _serve_thumb_for_path(src, sha)
+
+
 @app.get("/api/media/{sha}/file")
 def media_file(sha: str):
     src = find_media_by_sha(sha)
     if not src:
         raise HTTPException(status_code=404, detail="找不到素材文件")
+    mime, _ = mimetypes.guess_type(str(src))
+    return FileResponse(src, media_type=mime or "application/octet-stream")
+
+
+@app.get("/api/posts/{post_id}/thumb")
+def post_media_thumb(post_id: int):
+    src, cache_key = _resolve_post_media(post_id)
+    return _serve_thumb_for_path(src, cache_key)
+
+
+@app.get("/api/posts/{post_id}/file")
+def post_media_file(post_id: int):
+    src, _ = _resolve_post_media(post_id)
     mime, _ = mimetypes.guess_type(str(src))
     return FileResponse(src, media_type=mime or "application/octet-stream")
 
@@ -3607,7 +4672,7 @@ def save_weekly_slot(
     queue_group: str = Form(...),
     slot_id: Optional[int] = Form(None),
 ):
-    if account != safe_account_name(account) or not (ACCOUNTS_DIR / f"{account}.json").is_file():
+    if account != safe_account_name(account) or account not in (set(known_account_names()) | set(get_bsky_accounts())):
         raise HTTPException(status_code=400, detail="请选择已添加的账号")
     if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", posting_time):
         raise HTTPException(status_code=400, detail="请输入有效的时分")
@@ -3709,6 +4774,7 @@ def repost_from_analytics(
 ):
     acc = safe_account_name(account)
     grp = queue_group.strip() or "爆款重发"
+    platform = publishing_platform(acc)
     with get_db() as conn:
         ana = conn.execute("SELECT * FROM tweet_analytics WHERE id = ?", (ana_id,)).fetchone()
         if not ana:
@@ -3734,13 +4800,16 @@ def repost_from_analytics(
         del_at = calc_delete_at(dt, delete_after_hours, del_jitter_minutes)
 
         text = content.replace("\r\n", "\n").strip()
+        media_error = buffer_media_error(platform, Path(img_path).suffix.lower() if img_path else "")
+        if media_error:
+            raise HTTPException(status_code=400, detail=media_error)
         if not text and not img_path:
             raise HTTPException(status_code=400, detail="原媒体文件已不在本地/NAS，且文案为空，无法重发")
 
         conn.execute("INSERT OR IGNORE INTO queue_groups (name, created_at) VALUES (?, ?)", (grp, datetime.now(TZ).isoformat(timespec="seconds")))
         cur = conn.execute(
-            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-            (acc, grp, text, img_path, ana["sha256"], ana["file_name"], dt.isoformat(timespec="seconds"), del_at, datetime.now(TZ).isoformat(timespec="seconds")),
+            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (acc, grp, text, img_path, ana["sha256"], ana["file_name"], dt.isoformat(timespec="seconds"), del_at, datetime.now(TZ).isoformat(timespec="seconds"), platform),
         )
     return {"status": "ok", "id": cur.lastrowid, "queue_group": grp}
 
@@ -3751,7 +4820,8 @@ def get_history(account: str = "", include_failed: bool = False):
     with get_db() as conn:
         sql = f"""
             SELECT p.id, p.account, p.queue_group, p.content, p.image_path, p.sha256, p.file_name,
-                   p.scheduled_at, p.sent_at, p.status, p.buffer_post_id, p.tweet_url, p.error_msg,
+                   p.scheduled_at, p.sent_at, p.status, p.platform, p.connector, p.remote_post_id,
+                   p.buffer_post_id, p.tweet_url, p.error_msg,
                    COALESCE(ta.likes, 0) AS likes,
                    COALESCE(ta.reposts, 0) AS reposts,
                    COALESCE(ta.replies, 0) AS replies,
@@ -3805,15 +4875,23 @@ async def create_post(
     if not use_weekly_calendar and jitter_minutes > 0:
         dt = dt + timedelta(seconds=random.randint(0, int(jitter_minutes * 60)))
 
+    media_name = (nas_path or "").strip() or (image.filename if image else None)
+    platform = publishing_platform(acc)
+    media_error = buffer_media_error(platform, Path(media_name).suffix.lower() if media_name else "")
+    if media_error:
+        raise HTTPException(status_code=400, detail=media_error)
+
     saved_image = None
     if nas_path and nas_path.strip():
         root_res = NAS_ROOT.resolve()
         candidate = (root_res / nas_path.strip().lstrip("/")).resolve()
-        if not candidate.is_relative_to(root_res) or not candidate.is_file() or candidate.name.startswith(".ai-settings"):
+        if not candidate.is_relative_to(root_res) or not candidate.is_file() or candidate.suffix.lower() not in MEDIA_EXTS:
             raise HTTPException(status_code=400, detail="所选 NAS 文件不存在")
         saved_image = str(candidate)
     elif image and image.filename:
-        ext = Path(image.filename).suffix.lower() or ".png"
+        ext = Path(image.filename).suffix.lower()
+        if ext not in MEDIA_EXTS:
+            raise HTTPException(status_code=400, detail="不支持的媒体文件格式")
         fname = f"{uuid.uuid4().hex}{ext}"
         fpath = UPLOAD_DIR / fname
         fpath.write_bytes(await image.read())
@@ -3833,22 +4911,10 @@ async def create_post(
 
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (acc, (queue_group.strip() or "默认队列"), text, saved_image, post_sha, post_fname, dt.isoformat(timespec="seconds"), del_at, "weekly" if use_weekly_calendar else "pending", datetime.now(TZ).isoformat(timespec="seconds")),
+            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (acc, (queue_group.strip() or "默认队列"), text, saved_image, post_sha, post_fname, dt.isoformat(timespec="seconds"), del_at, "weekly" if use_weekly_calendar else "pending", datetime.now(TZ).isoformat(timespec="seconds"), platform),
         )
     return {"status": "ok", "id": cur.lastrowid, "account": acc, "scheduled_at": dt.isoformat(timespec="seconds")}
-
-
-@app.post("/api/posts/{post_id}/delete-x")
-async def delete_from_x_now(post_id: int, background_tasks: BackgroundTasks):
-    with get_db() as conn:
-        row = conn.execute("SELECT tweet_url FROM posts WHERE id = ?", (post_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="未找到该推文")
-        if not row["tweet_url"]:
-            raise HTTPException(status_code=400, detail="该推文未记录 X 链接，无法远程删除")
-    background_tasks.add_task(delete_post_from_x_by_id, post_id)
-    return {"status": "queued"}
 
 
 @app.post("/api/posts/{post_id}/repost")
@@ -3864,6 +4930,7 @@ def repost_from_post(
 ):
     acc = safe_account_name(account)
     grp = queue_group.strip() or "爆款重发"
+    platform = publishing_platform(acc)
     with get_db() as conn:
         orig = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
         if not orig:
@@ -3888,13 +4955,16 @@ def repost_from_post(
         del_at = calc_delete_at(dt, delete_after_hours, del_jitter_minutes)
 
         text = content.replace("\r\n", "\n").strip()
+        media_error = buffer_media_error(platform, Path(img_path).suffix.lower() if img_path else "")
+        if media_error:
+            raise HTTPException(status_code=400, detail=media_error)
         if not text and not img_path:
             raise HTTPException(status_code=400, detail="原媒体文件已不在本地/NAS，且文案为空，无法重发")
 
         conn.execute("INSERT OR IGNORE INTO queue_groups (name, created_at) VALUES (?, ?)", (grp, datetime.now(TZ).isoformat(timespec="seconds")))
         cur = conn.execute(
-            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-            (acc, grp, text, img_path, orig["sha256"], orig["file_name"], dt.isoformat(timespec="seconds"), del_at, datetime.now(TZ).isoformat(timespec="seconds")),
+            "INSERT INTO posts (account, queue_group, content, image_path, sha256, file_name, scheduled_at, delete_at, status, created_at, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (acc, grp, text, img_path, orig["sha256"], orig["file_name"], dt.isoformat(timespec="seconds"), del_at, datetime.now(TZ).isoformat(timespec="seconds"), platform),
         )
     return {"status": "ok", "id": cur.lastrowid, "queue_group": grp}
 
@@ -4268,11 +5338,17 @@ def _tg_run_job(job_id: str):
 @app.get("/api/telegram/settings")
 def tg_get_settings():
     token = get_setting("tg_bot_token", "")
+    tags_map = get_account_tags()
+    chats = []
+    for c in _tg_chats():
+        item = dict(c)
+        item["tags"] = tags_map.get(f"tg:{item.get('chat_id', '')}", [])
+        chats.append(item)
     return {
         "has_token": bool(token),
         "token_masked": (token[:6] + "…" + token[-4:]) if len(token) > 12 else "",
         "bot_username": get_setting("tg_bot_username", ""),
-        "chats": _tg_chats(),
+        "chats": chats,
     }
 
 
@@ -4324,7 +5400,7 @@ def tg_discover():
 def tg_test(payload: dict = Body(...)):
     cid = str(payload.get("chat_id") or "").strip()
     try:
-        _tg_call("sendMessage", {"chat_id": cid, "text": "✅ X 发帖后台：Telegram 连接测试成功"}, timeout=20)
+        _tg_call("sendMessage", {"chat_id": cid, "text": "✅ AutoSocial：Telegram 连接测试成功"}, timeout=20)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True}
@@ -4471,7 +5547,7 @@ tg_init_rules()
 def _tg_rule_candidates(rule) -> list:
     folder = _tg_resolve(rule["nas_folder"])
     if not folder.is_dir():
-        raise RuntimeError(f"文件夹不存在：/volume1/{rule['nas_folder']}")
+        raise RuntimeError(f"文件夹不存在：/{rule['nas_folder']}")
     paths = _tg_collect([], [rule["nas_folder"]], bool(rule["recursive"]))
     root = NAS_ROOT.resolve()
     with get_db() as conn:
@@ -4606,7 +5682,7 @@ def _tg_rule_payload(p: dict) -> dict:
         "recursive": 1 if p.get("recursive", True) else 0,
         "pick_order": p.get("pick_order") if p.get("pick_order") in ("random", "name", "newest", "oldest") else "random",
         "per_run": per_run, "schedule_mode": mode, "interval_value": val, "interval_unit": unit,
-        "active_start": str(p.get("active_start") or "00:00")[:5], "active_end": str(p.get("active_end") or "23:59")[:5],
+        "active_start": account_window("tg:" + str(cid))[0], "active_end": account_window("tg:" + str(cid))[1],
         "time_slots": str(p.get("time_slots") or "")[:300], "jitter_mins": max(0.0, min(jitter, 600.0)),
         "caption_pool": str(p.get("caption_pool") or "")[:8000], "album": 1 if p.get("album", True) else 0,
         "compress": 1 if p.get("compress", True) else 0, "enabled": 1 if p.get("enabled", True) else 0,
@@ -4682,6 +5758,108 @@ def tg_delete_rule(rule_id: int):
 # ==== TG-END ====
 
 
+try:
+    APP_BUILD = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+except Exception:
+    APP_BUILD = datetime.now().strftime("%Y%m%d%H%M%S")
+
+
+ACTIVE_DEFAULT = {"on": True, "start": "08:00", "end": "23:30"}
+
+
+def _active_map() -> dict:
+    try:
+        d = json.loads(get_setting("account_active_hours", "{}") or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _norm_hhmm(v, default):
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(v or "").strip()[:5])
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return default
+    return f"{int(m.group(1)):02d}:{m.group(2)}"
+
+
+def account_active(key: str) -> dict:
+    """活跃时段 per account (key = account name, or 'tg:<chat_id>' for Telegram targets)."""
+    m = _active_map()
+    v = m.get(key)
+    if v is None:
+        v = next((x for k, x in m.items() if k.lower() == (key or "").lower()), None)
+    v = v if isinstance(v, dict) else ACTIVE_DEFAULT
+    return {"on": bool(v.get("on", True)), "start": _norm_hhmm(v.get("start"), "08:00"), "end": _norm_hhmm(v.get("end"), "23:30")}
+
+
+def account_window(key: str) -> tuple:
+    migrate_active_hours()
+    a = account_active(key)
+    return (a["start"], a["end"]) if a["on"] else ("00:00", "23:59")
+
+
+def apply_account_window(conn, key: str, a_s: str, a_e: str):
+    if key.startswith("tg:"):
+        conn.execute("UPDATE tg_rules SET active_start = ?, active_end = ? WHERE chat_id = ?", (a_s, a_e, key[3:]))
+    else:
+        conn.execute("UPDATE watch_rules SET active_start = ?, active_end = ? WHERE lower(account) = lower(?)", (a_s, a_e, key))
+
+
+def migrate_active_hours():
+    """First run: copy each account's existing rule hours into the account setting."""
+    m = _active_map()
+    changed = False
+    with get_db() as conn:
+        rows = [("", r["account"], r["active_start"], r["active_end"]) for r in conn.execute(
+            "SELECT account, active_start, active_end FROM watch_rules WHERE COALESCE(schedule_mode, 'interval') = 'interval' ORDER BY enabled DESC, id")]
+        try:
+            rows += [("tg:", r["chat_id"], r["active_start"], r["active_end"]) for r in conn.execute(
+                "SELECT chat_id, active_start, active_end FROM tg_rules WHERE COALESCE(schedule_mode, 'interval') = 'interval' ORDER BY enabled DESC, id")]
+        except sqlite3.OperationalError:
+            pass
+        for prefix, name, a_s, a_e in rows:
+            key = prefix + name
+            if key in m or any(k.lower() == key.lower() for k in m):
+                continue
+            a_s, a_e = _norm_hhmm(a_s, "00:00"), _norm_hhmm(a_e, "23:59")
+            m[key] = {"on": not (a_s == "00:00" and a_e == "23:59"), "start": a_s if a_s != "00:00" or a_e != "23:59" else "08:00",
+                      "end": a_e if a_s != "00:00" or a_e != "23:59" else "23:30"}
+            changed = True
+        if changed:
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('account_active_hours', ?)", (json.dumps(m, ensure_ascii=False),))
+    return m
+
+
+@app.get("/api/account-active-hours")
+def api_account_active_hours():
+    m = migrate_active_hours()
+    return {k: account_active(k) for k in m}
+
+
+@app.put("/api/account-active-hours")
+def api_set_account_active_hours(payload: dict = Body(...)):
+    key = str(payload.get("key") or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="缺少账号")
+    start, end = _norm_hhmm(payload.get("start"), ""), _norm_hhmm(payload.get("end"), "")
+    if not start or not end:
+        raise HTTPException(status_code=400, detail="时间格式应为 HH:MM")
+    migrate_active_hours()
+    m = _active_map()
+    for k in [k for k in m if k.lower() == key.lower() and k != key]:
+        m.pop(k)
+    m[key] = {"on": bool(payload.get("on", True)), "start": start, "end": end}
+    with get_db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('account_active_hours', ?)", (json.dumps(m, ensure_ascii=False),))
+        apply_account_window(conn, key, *((start, end) if m[key]["on"] else ("00:00", "23:59")))
+    return {"ok": True, "key": key, **account_active(key)}
+
+
+@app.get("/api/build")
+def api_build():
+    return {"build": APP_BUILD}
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return r"""<!doctype html>
@@ -4689,7 +5867,7 @@ def index():
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>X 发帖后台 · DS220+</title>
+<title>AutoSocial</title>
 <style>
   :root {
     --bg:#f6f7f9; --panel:#fff; --line:#e6e8ec; --line2:#f0f1f4;
@@ -4728,7 +5906,7 @@ def index():
   .topbar h1 { font-size:19px; margin:0; font-weight:700; white-space:nowrap; }
   .topbar .clock { color:var(--muted); font-size:12.5px; }
   .topbar .spacer { flex:1; }
-  .content { padding:22px 28px 60px; max-width:1360px; width:100%; }
+  .content { padding:22px 28px 60px; max-width:none; width:100%; }
   .page-desc { color:var(--text2); margin:-6px 0 16px; font-size:13px; }
 
   /* ---------- cards ---------- */
@@ -4864,6 +6042,28 @@ def index():
   .acc-last { display:flex; gap:10px; align-items:flex-start; border-top:1px solid var(--line2); padding-top:10px; font-size:12.5px; }
   .acc-last .clamp { -webkit-line-clamp:2; }
   tr.just-added td { background:#fff8db; transition:background 1s; }
+  .nav-item .ico { display:inline-flex; align-items:center; justify-content:center; }
+  .nav-item.active .ico { opacity:1; color:#93c5fd; }
+  .filters .sel-plat-wrap { flex:0 0 auto !important; }
+  .filters select { max-width:240px; }
+  .row-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; max-width:230px; }
+  .row-actions .links { display:flex; gap:2px; align-items:center; }
+  code.path { white-space:normal; word-break:normal; overflow-wrap:normal; }
+  .cal .acc { min-width:0; overflow:hidden; padding:8px 6px 6px 0; }
+  .cal .acc .acc-link, .cal .acc .acc-tag { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cal-note { color:var(--muted); font-size:12px; margin-top:8px; }
+  .switch { position:relative; display:inline-block; width:34px; height:19px; vertical-align:middle; margin-left:6px; cursor:pointer; }
+  .switch input { opacity:0; width:0; height:0; position:absolute; }
+  .switch .slider { position:absolute; inset:0; background:#cbd5e1; border-radius:99px; transition:background .15s; }
+  .switch .slider::before { content:''; position:absolute; width:15px; height:15px; left:2px; top:2px; background:#fff; border-radius:50%; box-shadow:0 1px 2px rgba(0,0,0,.2); transition:transform .15s; }
+  .switch input:checked + .slider { background:var(--accent); }
+  .switch input:checked + .slider::before { transform:translateX(15px); }
+  .switch input:focus-visible + .slider { outline:2px solid var(--accent); outline-offset:2px; }
+  .times-off { opacity:.4; pointer-events:none; }
+  .acc-active { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  .acc-active .switch { margin-left:0; }
+  .acc-active input[type=time] { padding:3px 6px; font-size:12.5px; width:112px; }
+  .active-info { display:inline-block; padding:7px 10px; border:1px solid var(--line); border-radius:var(--r-sm); background:var(--line2); color:var(--text2); font-size:13px; }
   .qfilter-card { position:sticky; top:58px; z-index:6; }
   .batchbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; margin-bottom:10px; background:var(--line2); border-radius:10px; font-size:13px; }
   .batchbar .sep { width:1px; height:20px; background:var(--line); }
@@ -4990,6 +6190,23 @@ def index():
   .tg-progress { height:8px; background:var(--line2); border-radius:99px; overflow:hidden; margin:8px 0; }
   .tg-progress > div { height:100%; background:var(--accent); transition:width .4s; }
   /* TG-END */
+  .acct-tags { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+  .acct-tag-chip { display:inline-flex; align-items:center; font-size:11px; line-height:1.2; padding:2px 7px; border-radius:999px; background:rgba(37,99,235,.09); color:#1d4ed8; border:1px solid rgba(37,99,235,.18); white-space:nowrap; }
+  .acct-tag-add { display:inline-flex; align-items:center; font-size:11px; line-height:1.2; padding:2px 7px; border-radius:999px; border:1px dashed var(--line); background:transparent; color:var(--muted); cursor:pointer; white-space:nowrap; }
+  .acct-tag-add:hover { border-color:var(--brand); color:var(--brand); }
+  .tag-filter-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px; }
+  .tag-pill { display:inline-flex; align-items:center; gap:4px; font-size:12px; padding:3px 10px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  .tag-pill:hover { border-color:var(--brand); color:var(--brand); }
+  .tag-pill.active { background:var(--brand); color:#fff; border-color:var(--brand); }
+  .acc-link { text-decoration:none; color:inherit; display:inline-flex; align-items:center; gap:8px; }
+  .acc-mini-ava { width:26px; height:26px; border-radius:50%; object-fit:cover; flex:none; border:1px solid rgba(15,23,42,.12); background:#e2e8f0; display:inline-flex; align-items:center; justify-content:center; font-size:11px; font-weight:600; color:#475569; }
+  .acc-link:hover .acc-tag { filter:brightness(.95); text-decoration:underline; }
+  .nas-file-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border-bottom:1px solid #f1f5f9; }
+  .nas-file-row:last-child { border-bottom:none; }
+  .nas-file-row:hover { background:#f8fafc; }
+  .nas-file-main { display:flex; align-items:center; gap:10px; min-width:0; flex:1; cursor:pointer; }
+  .nas-file-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; }
+  .nas-thumb { width:42px; height:42px; flex:none; }
 </style>
 </head>
 <body>
@@ -4997,21 +6214,23 @@ def index():
 <aside class="sidenav">
   <div class="brand">
     <div class="brand-logo">X</div>
-    <div><div class="brand-name">X 发帖后台</div><div class="brand-sub">Buffer · DS220+</div></div>
+    <div class="brand-name">AutoSocial</div>
   </div>
-  <button type="button" class="nav-item" id="nav-overview" onclick="switchTab('overview')"><span class="ico">◎</span>概览</button>
-  <div class="nav-group">发布</div>
-  <button type="button" class="nav-item" id="nav-manual" onclick="switchTab('manual')"><span class="ico">✎</span>新建发帖</button>
-  <button type="button" class="nav-item" id="nav-watch" onclick="switchTab('watch')"><span class="ico">⟳</span>自动取料</button>
-  <button type="button" class="nav-item" id="nav-text" onclick="switchTab('text')"><span class="ico">❝</span>文案库</button>
-  <!-- TG-BEGIN --><button type="button" class="nav-item" id="nav-telegram" onclick="switchTab('telegram')"><span class="ico">✈</span>发到 Telegram<span class="nbadge" id="navBadgeTg" hidden></span></button><!-- TG-END -->
-  <div class="nav-group">跟踪</div>
-  <button type="button" class="nav-item" id="nav-queue" onclick="switchTab('queue')"><span class="ico">☰</span>发送队列<span class="nbadge" id="navBadgeQueue" hidden></span></button>
-  <button type="button" class="nav-item" id="nav-history" onclick="switchTab('history')"><span class="ico">✓</span>历史记录</button>
-  <button type="button" class="nav-item" id="nav-accounts" onclick="switchTab('accounts')"><span class="ico">◉</span>账号实况<span class="nbadge" id="navBadgeAccounts" hidden></span></button>
-  <button type="button" class="nav-item" id="nav-analytics" onclick="switchTab('analytics')"><span class="ico">▦</span>数据分析</button>
-  <div class="nav-group">系统</div>
-  <button type="button" class="nav-item" id="nav-settings" onclick="switchTab('settings')"><span class="ico">⚙</span>设置</button>
+  <button type="button" class="nav-item" id="nav-overview" onclick="switchTab('overview')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>概览</button>
+  <div class="nav-group" id="navGroup-publish">发布</div>
+  <button type="button" class="nav-item" id="nav-manual" onclick="switchTab('manual')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>新建发帖</button>
+  <button type="button" class="nav-item" id="nav-watch" onclick="switchTab('watch')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></span>自动取料</button>
+  <button type="button" class="nav-item" id="nav-text" onclick="switchTab('text')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7h4v4c0 3-1.5 5-4 6"/><path d="M14 7h4v4c0 3-1.5 5-4 6"/></svg></span>文案库</button>
+  <div class="nav-group" id="navGroup-track">跟踪</div>
+  <button type="button" class="nav-item" id="nav-queue" onclick="switchTab('queue')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4.5" cy="6" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="18" r="1.2"/></svg></span>发送队列<span class="nbadge" id="navBadgeQueue" hidden></span></button>
+  <button type="button" class="nav-item" id="nav-history" onclick="switchTab('history')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>历史记录</button>
+  <button type="button" class="nav-item" id="nav-accounts" onclick="switchTab('accounts')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg></span>账号实况<span class="nbadge" id="navBadgeAccounts" hidden></span></button>
+  <button type="button" class="nav-item" id="nav-analytics" onclick="switchTab('analytics')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M6 16v-5M11 16V5M16 16v-8"/></svg></span>数据分析</button>
+  <div class="nav-group" id="navGroup-system">系统</div>
+  <button type="button" class="nav-item" id="nav-account-mgr" onclick="switchTab('account-mgr')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14.5 8.5l2 2"/></svg></span>账号管理</button>
+  <button type="button" class="nav-item" id="nav-settings" onclick="switchTab('settings')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></span>设置</button>
+  <button type="button" class="nav-item" id="nav-users" onclick="switchTab('users')"><span class="ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2 .8 3.5 2.9 3.5 5.7"/></svg></span>用户管理</button>
+  <div id="navUserBox" style="margin-top:auto;padding:10px;border-top:1px solid var(--line);font-size:12px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between;gap:6px;" hidden></div>
   <div class="nav-foot">每 15 秒自动刷新</div>
 </aside>
 
@@ -5021,7 +6240,8 @@ def index():
     <span class="clock" id="clock">NAS 时间加载中...</span>
     <span class="spacer"></span>
     <button type="button" class="sec sm" onclick="refreshAll()">刷新</button>
-    <button type="button" class="sm" onclick="switchTab('manual')">+ 新建发帖</button>
+    <span id="topbarRoleBadge" class="badge" hidden></span>
+    <button type="button" class="sm" id="topbarNewPostBtn" onclick="switchTab('manual')">+ 新建发帖</button>
   </header>
   <div class="content">
 
@@ -5054,6 +6274,11 @@ def index():
 
   <!-- ============ 新建发帖 ============ -->
   <section id="tabManual" class="page" hidden>
+    <div class="row" role="group" aria-label="发布通道" style="margin-bottom:14px;align-items:center;">
+      <button type="button" id="manualModeSocial" aria-pressed="true" onclick="showManualPlatform('social')">𝕏 / 🦋 社媒发帖（X / Bluesky）</button>
+      <button type="button" class="sec" id="manualModeTelegram" aria-pressed="false" onclick="showManualPlatform('telegram')">✈ Telegram 选料直发</button>
+    </div>
+    <div id="manualSocialPanel">
     <p class="page-desc">单条或批量发帖。选好素材后，每个文件生成一行，可在下方逐条修改文案和时间。</p>
     <div class="card">
       <div class="card-h"><span class="step">1</span><h3>发到哪里</h3></div>
@@ -5064,7 +6289,7 @@ def index():
       </div>
     </div>
     <div class="card">
-      <div class="card-h"><span class="step">2</span><h3>选择素材</h3><span class="sub">可多选，不选则发纯文字</span></div>
+      <div class="card-h"><span class="step">2</span><h3>选择素材</h3><span class="sub">每个文件生成一条帖文</span></div>
       <div class="file-drop">
         <label class="file-btn">📁 从电脑选择<input type="file" id="mLocalFiles" multiple onchange="onLocalFiles(this)"></label>
         <button type="button" class="sec" onclick="openNasModal('manual')">🗄 从 NAS 选择</button>
@@ -5078,8 +6303,8 @@ def index():
           <button type="button" class="ghost sm" onclick="saveCurrentText()">存入文案库</button>
         </div>
       </div>
-      <textarea id="mText" placeholder="写推文内容。单条直接写；多条用单独一行 --- 分隔；只发图片/视频可留空。" oninput="updateCharCount(this)"></textarea>
-      <div class="counter" id="cntWrap"><span id="cnt">0</span> / 280 字</div>
+      <textarea id="mText" placeholder="写帖文内容。单条直接写；多条用单独一行 --- 分隔；只发图片/视频可留空。" oninput="updateCharCount(this)"></textarea>
+      <div class="counter" id="cntWrap"><span id="cnt">0</span> 字</div>
       <div class="row" style="margin-top:6px;">
         <button type="button" class="sec sm" onclick="fillBySeparator()">按 --- 拆成多条</button>
         <button type="button" class="sec sm" onclick="fillAllRows()">同一文案填入所有行</button>
@@ -5109,6 +6334,50 @@ def index():
       <span class="summary" id="submitSummary">填写文案或选择素材后提交</span>
       <span class="spacer"></span>
       <button type="button" class="lg" id="mSubmitBtn" onclick="submitUnified()">加入排期队列</button>
+    </div>
+    </div>
+    <div id="manualTgPanel" hidden>
+      <p class="page-desc">从 NAS 直接挑图片/视频发到 Telegram 群组、频道或私聊。发到 Telegram 不会把素材算作 X 已用；同一个目标默认不重复发。</p>
+<div class="card">
+      <div class="card-h"><h3>选择素材</h3><div class="actions"><span class="muted">发到</span><select id="tgChat" onchange="tgLoadDir(tgCur)"></select></div></div>
+      <div class="tg-bar">
+        <button type="button" class="sec sm" onclick="tgLoadDir(tgParent)" id="tgUpBtn">← 上一级</button>
+        <code id="tgPath">/</code>
+        <span style="flex:1"></span>
+        <label class="inline"><input type="checkbox" id="tgHideSent" onchange="tgRender()"> 隐藏已发过的</label>
+        <button type="button" class="sec sm" onclick="tgSelectPage(true)">全选本页文件</button>
+        <button type="button" class="sec sm" onclick="tgSelectPage(false)">取消本页</button>
+      </div>
+      <div id="tgList" class="tg-grid"><div class="muted">加载中…</div></div>
+      <div class="muted" style="margin-top:8px;">点文件夹进入；勾选文件夹左上角的方框 = 发送整个文件夹。绿色「已发」表示之前已发到当前目标。</div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h3>发送</h3><div class="actions"><button type="button" class="sec sm" onclick="tgClearSel()">清空已选</button></div></div>
+      <div id="tgSelSummary" class="muted" style="margin-bottom:10px;">还没有选择素材</div>
+      <div class="fgrid">
+        <label class="field wide"><span class="lbl">文案（可留空，最多 1024 字）</span><textarea id="tgCaption" placeholder="会附在第一条消息上；勾选下面的选项可每条/每组都带"></textarea></label>
+        <div class="field wide">
+          <div class="inline" style="gap:18px;">
+            <label class="inline"><input type="checkbox" id="tgAlbum" checked> 合并为相册（每组最多 10 个）</label>
+            <label class="inline"><input type="checkbox" id="tgCaptionEach"> 每条/每组都带文案</label>
+            <label class="inline"><input type="checkbox" id="tgSkipSent" checked> 跳过已发到该目标的</label>
+            <label class="inline"><input type="checkbox" id="tgRecursive" checked> 文件夹包含子文件夹</label>
+            <label class="inline" title="Telegram 机器人单个文件上限 50MB，超过的视频用 ffmpeg 压缩到 720p 左右再发"><input type="checkbox" id="tgCompress" checked> 超过 50MB 的视频自动压缩</label>
+          </div>
+        </div>
+      </div>
+      <div class="inline" style="margin-top:12px;"><button type="button" id="tgSendBtn" onclick="tgSend()">发送到 Telegram</button></div>
+      <div id="tgJobBox" style="margin-top:12px;"></div>
+    </div>
+
+<div class="card">
+      <div class="card-h"><h3>最近发送</h3><div class="actions"><button type="button" class="sec sm" onclick="tgLoadHistory()">刷新</button></div></div>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>时间</th><th>目标</th><th>文件</th><th class="num">大小</th><th>备注</th><th>操作</th></tr></thead>
+        <tbody id="tgHistBody"></tbody>
+      </table></div>
+    </div>
     </div>
   </section>
 
@@ -5143,7 +6412,7 @@ def index():
           <div class="field"><span class="lbl">间隔</span>
             <div class="inline"><input type="number" id="watchInterval" value="60" min="1" step="1" style="max-width:100px;"><select id="watchIntervalUnit"><option value="minutes">分钟</option><option value="hours">小时</option><option value="days">天</option><option value="weeks">周</option><option value="months">月</option></select></div>
           </div>
-          <div class="field"><span class="lbl">活跃时段</span><span class="inline"><input type="time" id="watchActiveStart" value="08:00"> ~ <input type="time" id="watchActiveEnd" value="23:30"></span><span class="hint">支持跨午夜，如 20:00 ~ 01:00</span></div>
+          <div class="field"><span class="lbl">活跃时段</span><span id="watchActiveInfo" class="active-info">—</span><span class="hint">跟随账号设置，在「<a href="javascript:void(0)" onclick="switchTab('account-mgr')">账号管理</a>」统一修改</span></div>
         </span>
         <span id="watchSlotsBox" style="display:none;">
           <label class="field"><span class="lbl">每日时间点</span><input type="text" id="watchSlots" placeholder="09:00, 14:00, 20:30"><span class="hint">用逗号分隔</span></label>
@@ -5161,6 +6430,49 @@ def index():
         <button type="submit" id="watchSubmitBtn">添加自动取料规则</button>
       </div>
     </form>
+<div class="card" id="tgRulesCard">
+      <div class="card-h"><h3>Telegram 自动取料</h3><div class="actions"><button type="button" class="sm" onclick="tgEditRule(null)">+ 新建规则</button></div></div>
+      <p class="muted" style="margin:0 0 10px;">和发推的自动取料一样：监听一个 NAS 文件夹，按计划每次取没发过的新文件发到指定目标。每个目标单独记录已发，不会重复；和 X 的已用记录互不影响。</p>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>规则 / 目标</th><th>监听文件夹</th><th>计划 / 下次执行</th><th>剩余素材</th><th>最近记录</th><th>操作</th></tr></thead>
+        <tbody id="tgRulesBody"></tbody>
+      </table></div>
+      <div id="tgRuleForm" hidden style="margin-top:14px;border-top:1px solid var(--line2);padding-top:14px;">
+        <h3 id="tgRuleFormTitle" style="margin:0 0 10px;font-size:15px;">新建 Telegram 自动取料规则</h3>
+        <div class="fgrid">
+          <label class="field"><span class="lbl">规则名称</span><input type="text" id="trName" placeholder="可留空，如 每日推广图"></label>
+          <label class="field"><span class="lbl">发到</span><select id="trChat"></select></label>
+          <div class="field wide"><span class="lbl">NAS 文件夹</span>
+            <div class="inline"><input type="text" id="trFolder" placeholder="点击右侧按钮选择" readonly><button type="button" class="sec" onclick="tgPickFolder()">选择文件夹</button>
+            <label class="inline"><input type="checkbox" id="trRecursive" checked> 包含子文件夹</label></div>
+          </div>
+          <label class="field"><span class="lbl">每次发几个</span><input type="number" id="trPerRun" value="1" min="1" max="10" step="1"><span class="hint">多于 1 个时可合并成相册</span></label>
+          <label class="field"><span class="lbl">取料顺序</span><select id="trOrder"><option value="random">随机</option><option value="name">按文件名顺序</option><option value="newest">最新的先发</option><option value="oldest">最早的先发</option></select></label>
+          <label class="field"><span class="lbl">首次执行时间</span><input type="datetime-local" id="trNextRun"><span class="hint">留空 = 1 分钟后开始</span></label>
+          <label class="field"><span class="lbl">排期方式</span><select id="trMode" onchange="tgRuleModeUi()"><option value="interval">按间隔 + 每日活跃时段</option><option value="slots">每日固定时间点</option></select></label>
+        </div>
+        <div class="fgrid" style="margin-top:12px;">
+          <span id="trIntervalBox" style="display:contents;">
+            <div class="field"><span class="lbl">间隔</span><div class="inline"><input type="number" id="trInterval" value="60" min="1" step="1" style="max-width:100px;"><select id="trUnit"><option value="minutes">分钟</option><option value="hours">小时</option><option value="days">天</option><option value="weeks">周</option><option value="months">月</option></select></div></div>
+            <div class="field"><span class="lbl">活跃时段</span><span id="trActiveInfo" class="active-info">—</span><span class="hint">跟随这个发送目标的设置，在「<a href="javascript:void(0)" onclick="switchTab('account-mgr')">账号管理</a>」统一修改</span></div>
+          </span>
+          <span id="trSlotsBox" style="display:none;"><label class="field"><span class="lbl">每日时间点</span><input type="text" id="trSlots" placeholder="09:00, 14:00, 20:30"><span class="hint">用逗号分隔</span></label></span>
+          <label class="field"><span class="lbl">随机延迟（分钟）</span><input type="number" id="trJitter" value="3" min="0" step="1"><span class="hint">0 表示准时发</span></label>
+        </div>
+        <div class="fgrid" style="margin-top:12px;">
+          <label class="field wide"><span class="lbl">文案池</span><textarea id="trCaption" placeholder="可留空。多条文案用单独一行 --- 分隔，每次随机抽一条；支持 {name}（文件名）"></textarea></label>
+          <div class="field wide"><div class="inline" style="gap:18px;">
+            <label class="inline"><input type="checkbox" id="trAlbum" checked> 合并为相册</label>
+            <label class="inline"><input type="checkbox" id="trCompress" checked> 超过 50MB 的视频自动压缩</label>
+            <label class="inline"><input type="checkbox" id="trEnabled" checked> 启用</label>
+          </div></div>
+        </div>
+        <div class="row" style="justify-content:flex-end;gap:8px;display:flex;margin-top:10px;">
+          <button type="button" class="sec" onclick="tgCloseRuleForm()">取消</button>
+          <button type="button" id="trSubmit" onclick="tgSaveRule()">保存规则</button>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- ============ 文案库 ============ -->
@@ -5203,7 +6515,7 @@ def index():
     <div class="card">
       <div class="card-h"><h3>文案列表</h3><span class="sub">相同文案的历史推文归为同一素材，指标为累计值</span>
         <div class="actions">
-          <button type="button" class="sec sm" onclick="importTextPosts(this)">从 X 同步推文</button>
+          <button type="button" class="sec sm" onclick="importTextPosts(this)">同步历史帖文</button>
         </div>
       </div>
       <div class="filters">
@@ -5265,6 +6577,7 @@ def index():
         <input type="text" id="qFilterKw" class="grow" oninput="renderPostsTable();renderCalendar()" placeholder="搜索文案 / 文件名 / 指纹 / 报错">
         <select id="qFilterAcc" onchange="renderPostsTable();renderCalendar()"><option value="">全部账号</option></select>
         <select id="qFilterStatus" onchange="renderPostsTable();renderCalendar()">
+          <option value="open" selected>未发送（待发 / 失败）</option>
           <option value="">全部状态</option>
           <option value="pending">待发</option>
           <option value="weekly">等待周排期</option>
@@ -5274,8 +6587,8 @@ def index():
           <option value="failed">失败</option>
         </select>
         <select id="qFilterSort" onchange="renderPostsTable();renderCalendar()">
+          <option value="sched_asc" selected>最近要发的在前</option>
           <option value="sched_desc">排期从新到旧</option>
-          <option value="sched_asc">排期从旧到新</option>
           <option value="id_desc">最新创建在前</option>
         </select>
         <details>
@@ -5315,7 +6628,7 @@ def index():
         </div>
       </div>
       <div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th style="width:130px;">排期时间</th><th style="width:130px;">分组 / 账号</th><th>内容</th><th style="width:80px;">状态</th><th style="width:210px;">操作</th></tr></thead>
+        <thead><tr><th style="width:130px;">排期时间</th><th style="width:130px;">分组 / 账号</th><th style="width:210px;">素材</th><th>内容</th><th style="width:80px;">状态</th><th style="width:210px;">操作</th></tr></thead>
         <tbody id="tbody"></tbody>
       </table></div>
       <div class="pager" id="queuePager"></div>
@@ -5345,7 +6658,7 @@ def index():
         <span id="histCount" class="count"></span>
       </div>
       <div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th style="width:130px;">发送时间</th><th style="width:130px;">分组 / 账号</th><th style="width:220px;">素材</th><th>推文内容</th><th class="num">赞 / 转 / 评</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th style="width:130px;">发送时间</th><th style="width:130px;">分组 / 账号</th><th style="width:210px;">素材</th><th>推文内容</th><th class="num">赞 / 转 / 评</th><th>状态</th><th></th></tr></thead>
         <tbody id="histTableBody"></tbody>
       </table></div>
       <div class="pager" id="histPager"></div>
@@ -5358,6 +6671,7 @@ def index():
       <div class="card-h"><h3>账号实况</h3><span class="sub" id="accLiveSub"></span>
         <div class="actions"><button type="button" class="sec sm" onclick="loadAccountsLive(true)">刷新 Buffer 状态</button></div></div>
       <div id="accLiveSummary" class="row" style="gap:8px;margin-bottom:4px;"></div>
+      <div id="accLiveTagFilterBar" class="tag-filter-bar" hidden></div>
     </div>
     <div id="accLiveGrid" class="acc-grid"></div>
   </section>
@@ -5371,7 +6685,7 @@ def index():
         <thead><tr><th>账号</th><th class="num">今日</th><th class="num">近7天</th><th class="num">累计</th><th class="num">待发</th><th class="num">失败</th><th class="num hide-sm">已从X删</th><th class="num hide-sm">已用指纹</th><th class="num hide-sm">超长跳过</th><th class="num">总浏览</th><th class="num">总点赞</th></tr></thead>
         <tbody id="sumAccBody"></tbody>
       </table></div>
-      <div class="bars" id="sumDaily" style="max-width:520px;"></div>
+      <div class="bars" id="sumDaily"></div>
     </div>
     <div class="card">
       <div class="card-h"><h3>最佳发帖时间</h3><span class="sub" id="hmSub"></span>
@@ -5382,7 +6696,7 @@ def index():
         </div></div>
       <div id="hmTop" style="margin-bottom:10px;font-size:13px;"></div>
       <div class="tbl-wrap"><table class="heat" id="hmTable"></table></div>
-      <div class="muted" style="font-size:12px;margin-top:6px;">按推文发出的时间（新加坡时间）统计。颜色越深效果越好，格子里的小数字是样本条数，样本少于 3 条的格子仅供参考。</div>
+      <div class="muted" style="font-size:12px;margin-top:6px;">按推文发出的时间（服务器时区）统计。颜色越深效果越好，格子里的小数字是样本条数，样本少于 3 条的格子仅供参考。</div>
     </div>
     <div class="card" id="aiPlanCard">
       <div class="card-h"><h3>✨ AI 智能排期</h3><span class="sub">AI 分析这个账号表现最好的素材和时段，生成一份新排期，你确认后才加入队列</span></div>
@@ -5437,10 +6751,69 @@ def index():
   </section>
 
   <!-- ============ 设置 ============ -->
-    <!-- TG-BEGIN -->
-  <section id="tabTelegram" class="page" hidden>
-    <p class="page-desc">从 NAS 直接挑图片/视频发到 Telegram 群组、频道或私聊。发到 Telegram 不会把素材算作 X 已用，自动取料不受影响；同一个目标默认不重复发。</p>
-    <div class="card" id="tgSetupCard">
+  
+
+  <!-- ============ 账号管理 ============ -->
+  <section id="tabAccountMgr" class="page" hidden>
+    <div class="card">
+      <div class="card-h"><h3>添加账号</h3></div>
+      <div class="row" role="group" aria-label="账号连接方式" style="margin-bottom:14px;">
+        <button type="button" id="accountModeBuffer" aria-pressed="true" aria-controls="accountBufferPanel" onclick="showAccountConnection('buffer')">通过 Buffer</button>
+        <button type="button" class="sec" id="accountModeDirect" aria-pressed="false" aria-controls="accountDirectPanel" onclick="showAccountConnection('direct')">平台直连</button>
+      </div>
+
+      <div id="accountBufferPanel" role="region" aria-labelledby="accountModeBuffer">
+        <p class="muted">连接 Buffer 后，导入其中已连接的 X、Instagram、Facebook Pages、Threads、LinkedIn 和 TikTok 频道。</p>
+        <form class="row" style="margin-bottom:18px;align-items:flex-end;" onsubmit="addBufferAccount(event)">
+          <label class="field"><span class="lbl">连接名称（可选）</span><input type="text" id="bufNewLabel" maxlength="40" placeholder="如团队排期"></label>
+          <label class="field" style="flex:1;min-width:240px;"><span class="lbl">Buffer API Key</span><input type="password" id="bufNewKey" autocomplete="new-password" required></label>
+          <button type="submit" id="bufNewBtn">连接并导入频道</button>
+        </form>
+        <div class="fgrid">
+          <label class="field"><span class="lbl">更换主账号 API Key <span id="bufKeyStatus" class="muted"></span></span>
+            <input type="password" id="bufApiKey" placeholder="留空表示不修改" autocomplete="new-password"></label>
+          <label class="field"><span class="lbl">公网媒体域名</span>
+            <input type="text" id="bufMediaBase" placeholder="https://media.example.com"><span class="hint">供 Buffer 读取图片和视频的 HTTPS 媒体中转地址</span></label>
+        </div>
+        <div class="row">
+          <button type="button" onclick="saveBufferConfig()">保存设置</button>
+          <button type="button" class="sec" onclick="syncBufferChannels()">同步 Buffer 频道</button>
+          <span id="bufSyncMsg" class="muted"></span>
+        </div>
+        <div style="margin-top:18px;">
+          <div class="lbl" style="font-size:13px;font-weight:550;color:var(--text2);margin-bottom:6px;">Buffer 账号与频道</div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>Buffer 账号</th><th>API Key</th><th>已绑定频道</th><th></th></tr></thead>
+            <tbody id="bufAccountRows"></tbody>
+          </table></div>
+          <div id="bufChannelList" class="muted" hidden></div>
+        </div>
+      </div>
+
+      <div id="accountDirectPanel" role="region" aria-labelledby="accountModeDirect" hidden>
+        <label class="field" style="max-width:240px;">
+          <span class="lbl">选择平台</span>
+          <select id="directAccountPlatform" onchange="showDirectAccountPlatform()">
+            <option value="bluesky">Bluesky</option>
+            <option value="telegram">Telegram</option>
+          </select>
+        </label>
+        <form id="directBluesky" class="row" onsubmit="addBskyAccount(event)" style="gap:10px;align-items:flex-end;">
+          <label class="field"><span class="lbl">账号别名（英文/数字）</span><input id="bskyName" type="text" placeholder="如 bsky_main" style="width:150px;"></label>
+          <label class="field"><span class="lbl">Bluesky Handle</span><input id="bskyHandle" type="text" required placeholder="yourname.bsky.social" style="width:210px;"></label>
+          <label class="field"><span class="lbl">App Password（应用密码）</span><input id="bskyPass" type="password" autocomplete="new-password" required placeholder="xxxx-xxxx-xxxx-xxxx" style="width:200px;"></label>
+          <label class="field"><span class="lbl">PDS 地址</span><input id="bskyPds" type="text" value="https://bsky.social" style="width:150px;"></label>
+          <label class="field"><span class="lbl">默认内容标签</span><select id="bskyLabel" style="width:150px;">
+            <option value="sexual">sexual (擦边/性暗示)</option>
+            <option value="porn">porn (露骨成人)</option>
+            <option value="nudity">nudity (裸露)</option>
+            <option value="">无标签</option>
+          </select></label>
+          <button type="submit" id="bskyAddBtn">连接 Bluesky</button>
+          <span id="bskyMsg" class="muted" role="status"></span>
+        </form>
+        <div id="directTelegram" hidden style="margin-top:12px;">
+<div class="card" id="tgSetupCard">
       <div class="card-h"><h3>机器人与发送目标</h3><div class="actions"><span id="tgBotStatus"></span></div></div>
       <div class="fgrid">
         <div class="field wide"><span class="lbl">Bot Token</span>
@@ -5456,152 +6829,33 @@ def index():
       </table></div>
       <div class="inline" style="margin-top:10px;"><input type="text" id="tgNewName" placeholder="名称，如 素材群" style="width:160px;"><input type="text" id="tgNewId" placeholder="Chat ID，如 -100123… 或 @频道名" style="width:240px;"><button type="button" class="sec sm" onclick="tgAddChat()">手动添加</button></div>
     </div>
-
-    <div class="card">
-      <div class="card-h"><h3>选择素材</h3><div class="actions"><span class="muted">发到</span><select id="tgChat" onchange="tgLoadDir(tgCur)"></select></div></div>
-      <div class="tg-bar">
-        <button type="button" class="sec sm" onclick="tgLoadDir(tgParent)" id="tgUpBtn">← 上一级</button>
-        <code id="tgPath">/volume1/</code>
-        <span style="flex:1"></span>
-        <label class="inline"><input type="checkbox" id="tgHideSent" onchange="tgRender()"> 隐藏已发过的</label>
-        <button type="button" class="sec sm" onclick="tgSelectPage(true)">全选本页文件</button>
-        <button type="button" class="sec sm" onclick="tgSelectPage(false)">取消本页</button>
-      </div>
-      <div id="tgList" class="tg-grid"><div class="muted">加载中…</div></div>
-      <div class="muted" style="margin-top:8px;">点文件夹进入；勾选文件夹左上角的方框 = 发送整个文件夹。绿色「已发」表示之前已发到当前目标。</div>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><h3>发送</h3><div class="actions"><button type="button" class="sec sm" onclick="tgClearSel()">清空已选</button></div></div>
-      <div id="tgSelSummary" class="muted" style="margin-bottom:10px;">还没有选择素材</div>
-      <div class="fgrid">
-        <label class="field wide"><span class="lbl">文案（可留空，最多 1024 字）</span><textarea id="tgCaption" placeholder="会附在第一条消息上；勾选下面的选项可每条/每组都带"></textarea></label>
-        <div class="field wide">
-          <div class="inline" style="gap:18px;">
-            <label class="inline"><input type="checkbox" id="tgAlbum" checked> 合并为相册（每组最多 10 个）</label>
-            <label class="inline"><input type="checkbox" id="tgCaptionEach"> 每条/每组都带文案</label>
-            <label class="inline"><input type="checkbox" id="tgSkipSent" checked> 跳过已发到该目标的</label>
-            <label class="inline"><input type="checkbox" id="tgRecursive" checked> 文件夹包含子文件夹</label>
-            <label class="inline" title="Telegram 机器人单个文件上限 50MB，超过的视频用 ffmpeg 压缩到 720p 左右再发"><input type="checkbox" id="tgCompress" checked> 超过 50MB 的视频自动压缩</label>
-          </div>
         </div>
       </div>
-      <div class="inline" style="margin-top:12px;"><button type="button" id="tgSendBtn" onclick="tgSend()">发送到 Telegram</button></div>
-      <div id="tgJobBox" style="margin-top:12px;"></div>
     </div>
 
-    <div class="card" id="tgRulesCard">
-      <div class="card-h"><h3>Telegram 自动取料</h3><div class="actions"><button type="button" class="sm" onclick="tgEditRule(null)">+ 新建规则</button></div></div>
-      <p class="muted" style="margin:0 0 10px;">和发推的自动取料一样：监听一个 NAS 文件夹，按计划每次取没发过的新文件发到指定目标。每个目标单独记录已发，不会重复；和 X 的已用记录互不影响。</p>
+    <div class="card">
+      <div class="card-h"><h3>发布账号</h3></div>
+      <div id="accTagFilterBar" class="tag-filter-bar" hidden></div>
       <div class="tbl-wrap"><table>
-        <thead><tr><th>规则 / 目标</th><th>监听文件夹</th><th>计划 / 下次执行</th><th>剩余素材</th><th>最近记录</th><th>操作</th></tr></thead>
-        <tbody id="tgRulesBody"></tbody>
-      </table></div>
-      <div id="tgRuleForm" hidden style="margin-top:14px;border-top:1px solid var(--line2);padding-top:14px;">
-        <h3 id="tgRuleFormTitle" style="margin:0 0 10px;font-size:15px;">新建 Telegram 自动取料规则</h3>
-        <div class="fgrid">
-          <label class="field"><span class="lbl">规则名称</span><input type="text" id="trName" placeholder="可留空，如 每日推广图"></label>
-          <label class="field"><span class="lbl">发到</span><select id="trChat"></select></label>
-          <div class="field wide"><span class="lbl">NAS 文件夹</span>
-            <div class="inline"><input type="text" id="trFolder" placeholder="点击右侧按钮选择" readonly><button type="button" class="sec" onclick="tgPickFolder()">选择文件夹</button>
-            <label class="inline"><input type="checkbox" id="trRecursive" checked> 包含子文件夹</label></div>
-          </div>
-          <label class="field"><span class="lbl">每次发几个</span><input type="number" id="trPerRun" value="1" min="1" max="10" step="1"><span class="hint">多于 1 个时可合并成相册</span></label>
-          <label class="field"><span class="lbl">取料顺序</span><select id="trOrder"><option value="random">随机</option><option value="name">按文件名顺序</option><option value="newest">最新的先发</option><option value="oldest">最早的先发</option></select></label>
-          <label class="field"><span class="lbl">首次执行时间</span><input type="datetime-local" id="trNextRun"><span class="hint">留空 = 1 分钟后开始</span></label>
-          <label class="field"><span class="lbl">排期方式</span><select id="trMode" onchange="tgRuleModeUi()"><option value="interval">按间隔 + 每日活跃时段</option><option value="slots">每日固定时间点</option></select></label>
-        </div>
-        <div class="fgrid" style="margin-top:12px;">
-          <span id="trIntervalBox" style="display:contents;">
-            <div class="field"><span class="lbl">间隔</span><div class="inline"><input type="number" id="trInterval" value="60" min="1" step="1" style="max-width:100px;"><select id="trUnit"><option value="minutes">分钟</option><option value="hours">小时</option><option value="days">天</option><option value="weeks">周</option><option value="months">月</option></select></div></div>
-            <div class="field"><span class="lbl">活跃时段</span><span class="inline"><input type="time" id="trStart" value="08:00"> ~ <input type="time" id="trEnd" value="23:30"></span><span class="hint">支持跨午夜</span></div>
-          </span>
-          <span id="trSlotsBox" style="display:none;"><label class="field"><span class="lbl">每日时间点</span><input type="text" id="trSlots" placeholder="09:00, 14:00, 20:30"><span class="hint">用逗号分隔</span></label></span>
-          <label class="field"><span class="lbl">随机延迟（分钟）</span><input type="number" id="trJitter" value="3" min="0" step="1"><span class="hint">0 表示准时发</span></label>
-        </div>
-        <div class="fgrid" style="margin-top:12px;">
-          <label class="field wide"><span class="lbl">文案池</span><textarea id="trCaption" placeholder="可留空。多条文案用单独一行 --- 分隔，每次随机抽一条；支持 {name}（文件名）"></textarea></label>
-          <div class="field wide"><div class="inline" style="gap:18px;">
-            <label class="inline"><input type="checkbox" id="trAlbum" checked> 合并为相册</label>
-            <label class="inline"><input type="checkbox" id="trCompress" checked> 超过 50MB 的视频自动压缩</label>
-            <label class="inline"><input type="checkbox" id="trEnabled" checked> 启用</label>
-          </div></div>
-        </div>
-        <div class="row" style="justify-content:flex-end;gap:8px;display:flex;margin-top:10px;">
-          <button type="button" class="sec" onclick="tgCloseRuleForm()">取消</button>
-          <button type="button" id="trSubmit" onclick="tgSaveRule()">保存规则</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><h3>最近发送</h3><div class="actions"><button type="button" class="sec sm" onclick="tgLoadHistory()">刷新</button></div></div>
-      <div class="tbl-wrap"><table>
-        <thead><tr><th>时间</th><th>目标</th><th>文件</th><th class="num">大小</th><th>备注</th><th>操作</th></tr></thead>
-        <tbody id="tgHistBody"></tbody>
-      </table></div>
-    </div>
-  </section>
-  <!-- TG-END -->
-
-  <section id="tabSettings" class="page" hidden>
-    <div class="card">
-      <div class="card-h"><h3>Buffer 发送引擎</h3><span class="sub">通过 Buffer 官方 API 发到 X</span></div>
-      <div class="fgrid">
-        <label class="field"><span class="lbl">主账号 API Key <span id="bufKeyStatus" class="muted"></span></span>
-          <input type="password" id="bufApiKey" placeholder="留空表示不修改" autocomplete="new-password"></label>
-        <label class="field"><span class="lbl">公网媒体域名</span>
-          <input type="text" id="bufMediaBase" placeholder="https://media.example.com"><span class="hint">Cloudflare Tunnel 的 HTTPS 地址，指向本机 8090，用于让 Buffer 取图片/视频</span></label>
-      </div>
-      <div class="row">
-        <button type="button" onclick="saveBufferConfig()">保存设置</button>
-        <button type="button" class="sec" onclick="syncBufferChannels()">同步全部 Buffer 账号的 X 频道</button>
-        <span id="bufSyncMsg" class="muted"></span>
-      </div>
-      <div style="margin-top:18px;">
-        <div class="lbl" style="font-size:13px;font-weight:550;color:var(--text2);margin-bottom:6px;">Buffer 账号与频道</div>
-        <div class="tbl-wrap"><table>
-          <thead><tr><th>Buffer 账号</th><th>API Key</th><th>已绑定的 X 频道</th><th></th></tr></thead>
-          <tbody id="bufAccountRows"></tbody>
-        </table></div>
-        <div id="bufChannelList" class="muted" hidden></div>
-      </div>
-      <form class="row" style="margin-top:14px;padding:12px;border:1px dashed #cfd6e2;border-radius:var(--r);background:#fafbfd;" onsubmit="addBufferAccount(event)">
-        <strong style="font-size:13.5px;">+ 添加另一个 Buffer 账号</strong>
-        <input type="text" id="bufNewLabel" maxlength="40" placeholder="名称（可选，如 小号 Buffer）" style="width:200px;">
-        <input type="password" id="bufNewKey" placeholder="粘贴该 Buffer 账号的 Personal API Key" autocomplete="new-password" required style="flex:1;min-width:240px;">
-        <button type="submit" id="bufNewBtn">验证并添加</button>
-      </form>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><h3>Bluesky (Bsky) 直发账号</h3><span class="sub">直连 AT Protocol 官方接口，无需 Buffer、无需公网域名，支持文字/图片/视频直接发布与赞转评同步</span></div>
-      <form class="row" onsubmit="addBskyAccount(event)" style="gap:10px;align-items:flex-end;">
-        <label class="field"><span class="lbl">账号别名（英文/数字）</span><input id="bskyName" type="text" placeholder="如 bsky_main" style="width:150px;"></label>
-        <label class="field"><span class="lbl">Bluesky Handle</span><input id="bskyHandle" type="text" required placeholder="yourname.bsky.social" style="width:210px;"></label>
-        <label class="field"><span class="lbl">App Password（应用密码）</span><input id="bskyPass" type="password" required placeholder="xxxx-xxxx-xxxx-xxxx" style="width:200px;"></label>
-        <label class="field"><span class="lbl">PDS 地址</span><input id="bskyPds" type="text" value="https://bsky.social" style="width:150px;"></label>
-        <label class="field"><span class="lbl">默认内容标签</span><select id="bskyLabel" style="width:150px;">
-          <option value="sexual">sexual (擦边/性暗示)</option>
-          <option value="porn">porn (露骨成人)</option>
-          <option value="nudity">nudity (裸露)</option>
-          <option value="">无标签</option>
-        </select></label>
-        <button type="submit" id="bskyAddBtn">验证并添加 Bsky</button>
-        <span id="bskyMsg" class="muted" role="status"></span>
-      </form>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><h3>账号</h3><span class="sub">账号来自 Buffer 频道同步。同一个 Buffer 里新连的 X 账号点上方「同步」；另一个 Buffer 登录用上方「添加另一个 Buffer 账号」</span>
-        <div class="actions"><button type="button" class="ghost sm" onclick="openAccModal('')">上传旧版 auth.json</button></div>
-      </div>
-      <div class="tbl-wrap"><table>
-        <thead><tr><th>账号</th><th>Buffer 频道</th><th class="num">待发</th><th class="num">已发</th><th>更新时间</th><th></th></tr></thead>
+        <thead><tr><th>账号</th><th>标签</th><th>连接方式</th><th>活跃时段</th><th class="num">待发</th><th class="num">已发</th><th>更新时间</th><th></th></tr></thead>
         <tbody id="accTableBody"></tbody>
       </table></div>
     </div>
 
+    <div class="card">
+      <div class="card-h"><h3>连接数据源</h3><span class="sub">读取 X 和 Threads 的官方帖文指标，可与 Buffer 发布同时使用。</span></div>
+      <form id="analysisSourceForm" class="row" style="align-items:flex-end;" onsubmit="saveAnalysisSource(event)">
+        <label class="field"><span class="lbl">发布账号</span><select id="analysisSourceAccount" required onchange="renderAnalysisSource()"></select></label>
+        <label class="field"><span class="lbl">平台访问令牌</span><input id="analysisSourceToken" type="password" maxlength="4096" autocomplete="new-password" required></label>
+        <button type="submit" id="analysisSourceSave">保存授权</button>
+        <button type="button" id="analysisSourceRemove" class="sec" onclick="removeAnalysisSource()" hidden>断开授权</button>
+        <span id="analysisSourceStatus" class="muted" role="status"></span>
+      </form>
+    </div>
+
+  </section>
+
+  <section id="tabSettings" class="page" hidden>
     <div class="card">
       <div class="card-h"><h3>AI 写作</h3><span class="sub">用于文案库里的「AI 生成」</span></div>
       <div id="tabAi">
@@ -5623,7 +6877,7 @@ def index():
       <div class="fgrid">
         <label class="field"><span class="lbl">文案冷却期（天）</span>
           <input type="number" id="sysCooldown" min="0" max="365" step="1">
-          <span class="hint">自动取料从文案分类里选文案时，同一账号这么多天内发过的文案不再选；全部都在冷却期时选最久没发的。0 = 关闭</span></label>
+          <span class="hint">自动取料从文案分类里选文案时，同一账号这么多天内发过的文案不再选；全部都在冷却期时，从最久没发的三分之一里随机选。0 = 关闭</span></label>
       </div>
       <div class="row"><button type="button" onclick="saveSystemSettings()">保存</button><span id="sysMsg" class="muted"></span></div>
       <div class="row" style="margin-top:14px;align-items:center;">
@@ -5648,6 +6902,64 @@ def index():
         <button type="button" onclick="saveMediaSettings()">保存</button>
         <button type="button" class="sec" id="msMoveBtn" onclick="moveExistingLongVideos()">把已发现的超长视频移过去</button>
         <span id="msMsg" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h3>管理员密码</h3><span class="sub">修改后立即生效；浏览器会要求使用新密码重新登录。</span></div>
+      <form class="row" onsubmit="changeAdminPassword(event)" style="align-items:flex-end;">
+        <label class="field" style="flex:1;min-width:240px;"><span class="lbl">新密码（至少 12 个字符）</span><input id="adminNewPassword" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required></label>
+        <label class="field" style="flex:1;min-width:240px;"><span class="lbl">确认新密码</span><input id="adminConfirmPassword" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required></label>
+        <button type="submit">修改管理员密码</button><span id="adminPasswordStatus" class="muted" role="status"></span>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============ 用户管理 ============ -->
+  <section id="tabUsers" class="page" hidden>
+    <div class="kpis" id="usersKpis"></div>
+    <div class="card">
+      <div class="card-h">
+        <div>
+          <h3>多用户与权限管理</h3>
+          <span class="sub">支持按角色（管理员 / 运营 / 只读）与模块粒度分配访问权限</span>
+        </div>
+        <div class="actions">
+          <button type="button" class="sec sm" onclick="loadUsers()">刷新</button>
+          <button type="button" class="sm" id="btnNewUser" onclick="openUserModal()">+ 新建用户</button>
+        </div>
+      </div>
+      <div class="tscroll">
+        <table>
+          <thead>
+            <tr>
+              <th>用户名 / 显示名称</th>
+              <th>角色</th>
+              <th>模块权限</th>
+              <th>状态</th>
+              <th>最近登录</th>
+              <th style="text-align:right;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="usersTbody"><tr><td colspan="6" class="empty">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h3>角色权限说明</h3><span class="sub">新建用户时会自动应用角色默认权限，也可按需勾选具体模块</span></div>
+      <div class="grid3" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+        <div style="border:1px solid var(--line);border-radius:10px;padding:12px;">
+          <div style="font-weight:600;margin-bottom:4px;"><span class="badge ok">管理员 admin</span></div>
+          <div class="muted" style="font-size:13px;">拥有全部模块权限，可执行系统设置、备份、用户管理及密码重置。</div>
+        </div>
+        <div style="border:1px solid var(--line);border-radius:10px;padding:12px;">
+          <div style="font-weight:600;margin-bottom:4px;"><span class="badge warn">运营 operator</span></div>
+          <div class="muted" style="font-size:13px;">默认可操作发帖、自动取料、文案库、Telegram、队列、历史、账号实况与数据分析；无系统设置与用户管理权限。</div>
+        </div>
+        <div style="border:1px solid var(--line);border-radius:10px;padding:12px;">
+          <div style="font-weight:600;margin-bottom:4px;"><span class="badge">只读 viewer</span></div>
+          <div class="muted" style="font-size:13px;">仅可查看已授权模块的数据和记录，所有新增、修改、删除与发送操作均会被服务端拦截。</div>
+        </div>
       </div>
     </div>
   </section>
@@ -5676,7 +6988,7 @@ def index():
 </div>
 <div id="toastBox" aria-live="polite"></div>
 
-<div class="modal-bg" id="mediaModal" onclick="if(event.target===this)closeMediaPreview()">
+<div class="modal-bg" id="mediaModal" style="z-index:120;" onclick="if(event.target===this)closeMediaPreview()">
   <div class="modal" style="max-width:820px;">
     <div class="top" style="margin-bottom:12px;">
       <div><h2 style="margin:0;word-break:break-all;" id="mediaModalTitle">素材预览</h2><div class="muted" id="mediaModalFp" style="word-break:break-all;"></div></div>
@@ -5696,11 +7008,84 @@ def index():
   </div>
 </div>
 
+<div class="modal-bg" id="userModal" onclick="if(event.target===this)closeUserModal()">
+  <div class="modal" style="max-width:600px;">
+    <div class="top" style="margin-bottom:12px;">
+      <h2 style="margin:0;" id="userModalTitle">新建用户</h2>
+      <button type="button" class="sec sm" onclick="closeUserModal()">关闭</button>
+    </div>
+    <form id="userForm" onsubmit="saveUserForm(event)">
+      <input type="hidden" id="umId">
+      <div class="fgrid" style="grid-template-columns:1fr 1fr;gap:12px;">
+        <label class="field"><span class="lbl">用户名（登录账号）</span>
+          <input type="text" id="umUsername" pattern="[a-zA-Z0-9_.-]{2,32}" placeholder="如 ops_alice" required>
+          <span class="hint">2–32 位字母、数字或 _ . -</span>
+        </label>
+        <label class="field"><span class="lbl">显示名称</span>
+          <input type="text" id="umDisplayName" maxlength="64" placeholder="如 Alice（运营）">
+        </label>
+        <label class="field" id="umPasswordWrap"><span class="lbl">初始密码（至少 8 位）</span>
+          <input type="password" id="umPassword" minlength="8" maxlength="1024" autocomplete="new-password">
+        </label>
+        <label class="field"><span class="lbl">角色</span>
+          <select id="umRole" onchange="onUserRoleChange()">
+            <option value="operator">运营 (operator)</option>
+            <option value="viewer">只读 (viewer)</option>
+            <option value="admin">管理员 (admin)</option>
+          </select>
+        </label>
+      </div>
+      <div style="margin-top:12px;">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="lbl" style="margin:0;">可访问模块权限</span>
+          <span style="display:flex;gap:6px;">
+            <button type="button" class="ghost sm" onclick="resetRoleDefaultPerms()">恢复角色默认</button>
+            <button type="button" class="ghost sm" onclick="selectAllUserPerms(true)">全选</button>
+            <button type="button" class="ghost sm" onclick="selectAllUserPerms(false)">清空</button>
+          </span>
+        </div>
+        <div id="umPermsGrid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:10px;border:1px solid var(--line);border-radius:8px;"></div>
+      </div>
+      <div class="row" style="margin-top:12px;justify-content:space-between;align-items:center;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:14px;">
+          <input type="checkbox" id="umEnabled" checked> 启用该账号
+        </label>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="sec" onclick="closeUserModal()">取消</button>
+          <button type="submit" id="umSaveBtn">保存</button>
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="userPwdModal" onclick="if(event.target===this)closeUserPwdModal()">
+  <div class="modal" style="max-width:440px;">
+    <div class="top" style="margin-bottom:12px;">
+      <h2 style="margin:0;" id="userPwdTitle">重置用户密码</h2>
+      <button type="button" class="sec sm" onclick="closeUserPwdModal()">关闭</button>
+    </div>
+    <form onsubmit="saveUserPwd(event)">
+      <input type="hidden" id="upmId">
+      <div class="field"><span class="lbl" id="upmHint">新密码（至少 8 位）</span>
+        <input type="password" id="upmPassword" minlength="8" maxlength="1024" autocomplete="new-password" required>
+      </div>
+      <div class="field" style="margin-top:10px;"><span class="lbl">确认新密码</span>
+        <input type="password" id="upmConfirm" minlength="8" maxlength="1024" autocomplete="new-password" required>
+      </div>
+      <div class="row" style="margin-top:14px;justify-content:flex-end;">
+        <button type="button" class="sec" onclick="closeUserPwdModal()">取消</button>
+        <button type="submit">确认重置</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="modal-bg" id="nasModal">
-  <div class="modal" style="max-width:760px;">
+  <div class="modal" style="max-width:960px;">
     <div class="top" style="margin-bottom:10px;">
       <div>
-        <h2 style="margin:0;">NAS 素材库（/volume1）</h2>
+        <h2 style="margin:0;">素材库</h2>
         <div class="muted" id="nasCurPath">/</div>
       </div>
       <div style="display:flex;gap:8px;">
@@ -5713,6 +7098,36 @@ def index():
     <div class="top">
       <span class="muted" id="nasSelCount">未选择</span>
       <button type="button" onclick="confirmNasSelect()">确认选择</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="watchPreviewModal" onclick="if(event.target===this)closeWatchPreview()">
+  <div class="modal" style="max-width:780px;">
+    <div class="top" style="margin-bottom:12px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;">预览下一条素材</h2>
+        <span id="wpAccountBadge"></span>
+        <span id="wpStatusBadge"></span>
+        <span class="muted" id="wpIndexLabel" style="font-size:12.5px;"></span>
+      </div>
+      <button type="button" class="sec" onclick="closeWatchPreview()">关闭</button>
+    </div>
+    <div id="wpBody" style="min-height:140px;"></div>
+    <div id="wpCaptionWrap" style="margin-top:12px;" hidden>
+      <div class="lbl" style="margin-bottom:4px;font-size:12.5px;color:var(--text2);">配文预览 <span id="wpCaptionHint" class="muted"></span></div>
+      <textarea id="wpCaption" rows="3" style="width:100%;"></textarea>
+    </div>
+    <div class="top" style="margin-top:14px;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="sec" id="wpPrevBtn" onclick="stepWatchPreview(-1)" hidden>← 上一个</button>
+        <button type="button" class="sec" id="wpNextBtn" onclick="stepWatchPreview(1)" hidden>看下一个 →</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-left:auto;">
+        <span id="wpRunningHint" class="muted" style="font-size:12.5px;" hidden>规则运行中（暂停后可在此手动选发）</span>
+        <button type="button" class="sec" id="wpPauseBtn" onclick="pauseAndKeepPreview()" hidden>暂停并手动挑选</button>
+        <button type="button" id="wpSendBtn" onclick="sendWatchCandidate()" hidden>发送这一条</button>
+      </div>
     </div>
   </div>
 </div>
@@ -5736,7 +7151,7 @@ def index():
         <label style="font-size:14px;">排期时间：<input type="datetime-local" id="repostAt" required></label>
       </div>
       <div class="row">
-        <textarea id="repostContent" maxlength="280" placeholder="推文文案（可留空发纯视频/图片）"></textarea>
+        <textarea id="repostContent" placeholder="推文文案（可留空发纯视频/图片）"></textarea>
       </div>
       <div class="row">
         <label style="font-size:14px;">发送延迟(分)：<input type="number" id="repostJitter" value="3" min="0" style="width:60px;"></label>
@@ -5747,28 +7162,6 @@ def index():
         <button type="submit">确认重发并放入队列</button>
       </div>
     </form>
-  </div>
-</div>
-
-<div class="modal-bg" id="accModal">
-  <div class="modal" style="max-width:680px;">
-    <div class="top" style="margin-bottom:12px;">
-      <h2 style="margin:0;" id="accModalTitle">登录 / 更新 X 账号会话</h2>
-      <button type="button" class="sec" onclick="closeAccModal()">关闭</button>
-    </div>
-    <div class="row" style="margin-top:0;margin-bottom:12px;">
-      <label style="font-size:14px;">账号别名：
-        <input type="text" id="modalAccName" placeholder="英文/数字，如 my_account" style="width:200px;" oninput="updateAccLoginCmd()">
-      </label>
-      <button type="button" onclick="copyAccLoginCmd()">一键复制登录命令</button>
-      <label style="cursor:pointer;">
-        <input type="file" id="modalAccFile" accept=".json" style="display:none" onchange="uploadAccFile(this)">
-        <span style="padding:8px 14px;border:1px solid #d1d5db;border-radius:8px;background:#fff;font-size:14px;display:inline-block;">或上传 auth.json</span>
-      </label>
-    </div>
-    <div id="accCopyTip" style="display:none;padding:10px 12px;border-radius:8px;background:#dcfce7;color:#166534;font-size:13px;margin-bottom:10px;"></div>
-    <div class="muted" style="margin-bottom:6px;">请在 Mac 终端粘贴运行下方命令，在弹出的浏览器里登录 X，完成后回终端按回车即可自动更新：</div>
-    <textarea id="accLoginCmdBox" readonly rows="4" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:#f9fafb;color:#111827;" onclick="this.select()"></textarea>
   </div>
 </div>
 
@@ -5849,7 +7242,8 @@ function updateCharCount(el) {
   const n = el.value.length;
   document.getElementById('cnt').innerText = n;
   const longest = Math.max(0, ...el.value.replace(/\r\n/g, '\n').split(/\n\s*---\s*\n/).map(s => s.trim().length));
-  document.getElementById('cntWrap').classList.toggle('over', longest > 280);
+  const platform = accPlatform(document.getElementById('mAccount').value);
+  document.getElementById('cntWrap').classList.toggle('over', platform === 'x' && longest > 280);
   updateBatchUi();
 }
 function updateBatchUi() {
@@ -5930,15 +7324,47 @@ async function renderOverview() {
       </div>`).join('') : '<div class="muted">队列里没有待发内容。自动取料规则会按计划补充。</div>';
   } catch { document.getElementById('ovUpcoming').innerHTML = '<div class="muted">无法加载队列</div>'; }
 }
-function openMediaPreview(sha, name) {
+function openMediaPreview(sha, name, postId = null) {
   const box = document.getElementById('mediaModalBody');
-  const url = '/api/media/' + sha + '/file';
+  const url = sha ? ('/api/media/' + encodeURIComponent(sha) + '/file') : (postId ? ('/api/posts/' + postId + '/file') : '');
+  if (!url) return;
   box.innerHTML = isVideoFile(name) || !name
     ? `<video src="${url}" controls autoplay playsinline style="max-width:100%;max-height:70vh;border-radius:8px;background:#000;" onerror="mediaMissing(this)"></video>`
     : `<img src="${url}" style="max-width:100%;max-height:70vh;border-radius:8px;" onerror="mediaMissing(this)">`;
   document.getElementById('mediaModalTitle').textContent = name || '素材预览';
-  document.getElementById('mediaModalFp').textContent = '指纹 ' + sha;
+  document.getElementById('mediaModalFp').textContent = sha ? ('指纹 ' + sha) : '本地素材文件';
   document.getElementById('mediaModal').style.display = 'flex';
+}
+function openNasMediaPreview(relPath, name) {
+  const box = document.getElementById('mediaModalBody');
+  const url = '/api/nas-media/file?subpath=' + encodeURIComponent(relPath);
+  box.innerHTML = isVideoFile(name || relPath)
+    ? `<video src="${url}" controls autoplay playsinline style="max-width:100%;max-height:70vh;border-radius:8px;background:#000;" onerror="mediaMissing(this)"></video>`
+    : `<img src="${url}" style="max-width:100%;max-height:70vh;border-radius:8px;" onerror="mediaMissing(this)">`;
+  document.getElementById('mediaModalTitle').textContent = name || '素材预览';
+  document.getElementById('mediaModalFp').textContent = 'NAS 素材：/' + relPath;
+  document.getElementById('mediaModal').style.display = 'flex';
+}
+function renderMediaThumbHtml({ sha = '', postId = null, name = '', imagePath = '' }) {
+  const hasMedia = Boolean(sha || imagePath);
+  if (!hasMedia) return '';
+  const displayName = name || (imagePath ? imagePath.split('/').pop() : '');
+  const thumbUrl = sha ? `/api/media/${encodeURIComponent(sha)}/thumb` : `/api/posts/${postId}/thumb`;
+  const isVid = isVideoFile(displayName || imagePath);
+  const shaArg = esc(sha || '').replace(/'/g, "\\'");
+  const nameArg = esc(displayName || '').replace(/'/g, "\\'");
+  const pidArg = postId ? Number(postId) : 'null';
+  return `<div class="thumb" onclick="openMediaPreview('${shaArg}', '${nameArg}', ${pidArg})" title="点击预览 / 播放">${isVid ? '<span class="play">▶</span>' : ''}<img loading="lazy" src="${thumbUrl}" alt="" onerror="this.parentElement.classList.add('none');this.remove();"></div>`;
+}
+function renderMediaCellHtml({ sha = '', postId = null, name = '', imagePath = '', fpUseCount = 0, emptyText = '<span class="muted">纯文字</span>' }) {
+  const hasMedia = Boolean(sha || imagePath);
+  if (!hasMedia) return emptyText;
+  const displayName = name || (imagePath ? imagePath.split('/').pop() : '素材');
+  const thumbHtml = renderMediaThumbHtml({ sha, postId, name: displayName, imagePath });
+  const fpHtml = sha
+    ? `<div class="fp" title="${esc(sha)}（点击复制完整指纹）" onclick="copyFp('${esc(sha)}')">指纹 ${esc(sha.slice(0, 12))}${fpUseCount > 1 ? ` · 发过 ${fpUseCount} 次` : ''}</div>`
+    : '';
+  return `<div style="display:flex;gap:10px;align-items:center;">${thumbHtml}<div style="min-width:0;word-break:break-all;"><div>${esc(displayName)}</div>${fpHtml}</div></div>`;
 }
 function mediaMissing(el) {
   const d = document.createElement('div');
@@ -5957,31 +7383,119 @@ async function copyFp(sha) {
 function showFailed() {
   switchTab('queue');
   document.getElementById('qFilterStatus').value = 'failed';
-  if (activeQueueGroup) selectQueueGroup(''); else renderPostsTable();
+  if (activeQueueGroup) selectQueueGroup(''); else { renderPostsTable(); renderCalendar(); }
 }
 
 let accountsList = [];
 let accountsMeta = {};
 const X_LOGO_SVG = '<svg class="plat-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>';
 const BSKY_LOGO_SVG = '<svg class="plat-ico" viewBox="0 0 600 530" fill="#0284c7"><path d="m135.72 44.03c66.496 49.921 138.02 151.14 164.28 205.46 26.262-54.316 97.782-155.54 164.28-205.46 47.98-36.021 125.72-63.892 125.72 24.795 0 17.712-10.155 148.79-16.111 170.07-20.703 73.984-96.144 92.854-163.25 81.433 117.3 19.964 147.14 86.092 82.697 152.22-122.39 125.59-175.91-31.511-189.63-71.766-2.514-7.3797-3.6904-10.832-3.7077-7.8964-0.0174-2.9357-1.1937 0.51669-3.7077 7.8964-13.714 40.255-67.233 197.36-189.63 71.766-64.444-66.128-34.605-132.26 82.697-152.22-67.108 11.421-142.55-7.4491-163.25-81.433-5.9562-21.282-16.111-152.36-16.111-170.07 0-88.687 77.742-60.816 125.72-24.795z"/></svg>';
+const TG_LOGO_SVG = '<svg class="plat-ico" viewBox="0 0 24 24" fill="#0088cc"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69.01-.03.01-.14-.07-.2-.08-.06-.19-.04-.27-.02-.12.03-1.99 1.27-5.62 3.72-.53.36-1.01.54-1.44.53-.47-.01-1.38-.27-2.06-.49-.83-.27-1.49-.42-1.43-.88.03-.24.37-.49 1.02-.74 3.99-1.74 6.65-2.89 7.99-3.45 3.81-1.58 4.6-1.85 5.12-1.86.11 0 .37.03.54.17.14.12.18.28.2.45-.01.06.01.24 0 .38z"/></svg>';
+const THREADS_LOGO_SVG = '<svg class="plat-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12.186 24h-.007c-3.581-.024-6.334-1.205-8.184-3.509C2.35 18.44 1.5 15.586 1.472 12.01v-.017c.03-3.579.879-6.43 2.525-8.482C5.845 1.205 8.6.024 12.18 0h.014c2.746.02 5.043.725 6.826 2.098 1.677 1.29 2.858 3.13 3.509 5.467l-2.04.569c-1.104-3.96-3.898-5.984-8.304-6.015-2.91.022-5.11.936-6.54 2.717C4.307 6.504 3.616 8.914 3.59 12c.025 3.086.718 5.496 2.057 7.164 1.43 1.783 3.631 2.698 6.54 2.717 2.623-.02 4.358-.631 5.8-2.045 1.647-1.613 1.618-3.593 1.09-4.798-.31-.71-.873-1.3-1.634-1.75-.192 1.352-.622 2.446-1.284 3.272-.886 1.102-2.14 1.704-3.73 1.79-1.202.065-2.361-.218-3.259-.801-1.063-.689-1.685-1.74-1.752-2.964-.065-1.19.408-2.285 1.33-3.082.88-.76 2.119-1.207 3.583-1.291a13.853 13.853 0 0 1 3.02.142c-.126-.742-.375-1.332-.75-1.757-.513-.586-1.308-.883-2.359-.89h-.029c-.844 0-1.992.232-2.721 1.32L7.734 7.847c.98-1.454 2.568-2.256 4.478-2.256h.044c3.194.02 5.097 1.975 5.287 5.388.108.046.216.094.321.142 1.49.7 2.58 1.761 3.154 3.07.797 1.82.871 4.79-1.548 7.158-1.85 1.81-4.094 2.628-7.277 2.65zm1.003-11.69c-.242 0-.487.007-.739.021-1.836.103-2.98.946-2.916 2.143.067 1.256 1.452 1.839 2.784 1.767 1.224-.065 2.818-.543 3.086-3.71a10.5 10.5 0 0 0-2.215-.221z"/></svg>';
 const BUFFER_LOGO_SVG = '<svg class="plat-ico" viewBox="0 0 24 24" fill="#2c4bff" title="via Buffer"><path d="M12 2L2 7l10 5 10-5-10-5zm0 7.5L2 12l10 5 10-5-10-2.5zm0 5L2 17l10 5 10-5-10-2.5z"/></svg>';
-function accPlatform(name) {
-  return (accountsMeta[name] && accountsMeta[name].platform) || 'x';
+const PLATFORM_NAMES = {
+  x: 'X', bsky: 'Bluesky', telegram: 'Telegram', instagram: 'Instagram', facebook: 'Facebook Pages',
+  threads: 'Threads', linkedin: 'LinkedIn', tiktok: 'TikTok',
+};
+const PLATFORM_TEXT_ICONS = {
+  x: '𝕏', bsky: '🦋', telegram: '✈', instagram: '📷', facebook: '📘',
+  threads: '🧵', linkedin: '💼', tiktok: '🎵',
+};
+function platformLogoSvg(platform) {
+  if (platform === 'bsky') return BSKY_LOGO_SVG;
+  if (platform === 'x') return X_LOGO_SVG;
+  if (platform === 'telegram') return TG_LOGO_SVG;
+  if (platform === 'threads') return THREADS_LOGO_SVG;
+  return '';
 }
-function isBufferAcc(name) {
-  return !!(accountsMeta[name] && accountsMeta[name].buffer_channel_id);
+function accPlatform(name) {
+  return accountsMeta[name]?.platform || 'x';
 }
 function accLabel(name) {
   if (!name) return '';
-  if (accPlatform(name) === 'bsky') return `🦋 ${name} (Bsky)`;
-  return isBufferAcc(name) ? `𝕏 ${name} (X · Buffer)` : `𝕏 ${name} (X)`;
+  const p = accPlatform(name);
+  const ico = PLATFORM_TEXT_ICONS[p] || '◎';
+  return `${ico} ${name} (${PLATFORM_NAMES[p] || '社交账号'})`;
 }
-function accBadgeHtml(name) {
+function accAvatarHtml(url, name) {
+  const ch = esc((String(name || '?').trim().slice(0, 1) || '?').toUpperCase());
+  if (!url) return `<span class="acc-mini-ava">${ch}</span>`;
+  const safeCh = ch.replace(/'/g, "\\'");
+  return `<img class="acc-mini-ava" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'acc-mini-ava',textContent:'${safeCh}'}))">`;
+}
+function accProfileUrl(a) {
+  if (!a || !a.name) return '';
+  if (a.external_link) return a.external_link;
+  if (a.platform === 'bsky') return 'https://bsky.app/profile/' + encodeURIComponent(a.bsky_handle || a.name);
+  if (a.platform === 'threads') return 'https://www.threads.net/@' + encodeURIComponent(a.name);
+  return 'https://x.com/' + encodeURIComponent(a.name);
+}
+function tgProfileUrl(chatId) {
+  const s = String(chatId || '').trim();
+  if (s.startsWith('@') && s.length > 1) return 'https://t.me/' + encodeURIComponent(s.slice(1));
+  const m = s.match(/^-100(\d+)$/);
+  if (m) return 'https://t.me/c/' + m[1];
+  return '';
+}
+function tgChatLinkHtml(chatId, label) {
+  const txt = esc(label || chatId || '');
+  const u = tgProfileUrl(chatId);
+  return u ? `<a class="acc-link" href="${esc(u)}" target="_blank" rel="noopener" title="打开 Telegram 群/频道" onclick="event.stopPropagation()">${txt}</a>` : txt;
+}
+function accBadgeHtml(name, asLink = true) {
   if (!name) return '';
-  const isBsky = accPlatform(name) === 'bsky';
-  const bufIco = (!isBsky && isBufferAcc(name)) ? BUFFER_LOGO_SVG : '';
-  return `<span class="acc-tag ${isBsky ? 'acc-bsky' : 'acc-x'}">${isBsky ? BSKY_LOGO_SVG : X_LOGO_SVG}${esc(name)}${bufIco}</span>`;
+  const platform = accPlatform(name);
+  const icon = platformLogoSvg(platform);
+  const platformText = icon ? '' : '<span class="muted">' + esc(PLATFORM_NAMES[platform]) + '</span> ';
+  const bufferIcon = accountsMeta[name]?.buffer_channel_id ? BUFFER_LOGO_SVG : '';
+  const tag = '<span class="acc-tag">' + icon + platformText + esc(name) + bufferIcon + '</span>';
+  if (!asLink) return tag;
+  const meta = accountsMeta[name] || { name, platform };
+  const url = accProfileUrl(meta);
+  return url ? `<a class="acc-link" href="${esc(url)}" target="_blank" rel="noopener" title="打开账号主页" onclick="event.stopPropagation()">${tag}</a>` : tag;
 }
+const ACCOUNT_SELECT_IDS = new Set([
+  'mAccount', 'watchAccount', 'qFilterAcc', 'histFilterAcc', 'anaAccount',
+  'hmAccount', 'apAccount', 'repostAccount', 'analysisSourceAccount', 'tgChat', 'trChat',
+]);
+function syncSelectAccountLogo(sel) {
+  if (!sel || !ACCOUNT_SELECT_IDS.has(sel.id)) return;
+  let badge = sel.previousElementSibling;
+  if (!badge || !badge.classList.contains('sel-plat-logo')) {
+    const wrap = document.createElement('span');
+    wrap.className = 'sel-plat-wrap';
+    wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex:1;min-width:0;';
+    sel.parentNode.insertBefore(wrap, sel);
+    badge = document.createElement('span');
+    badge.className = 'sel-plat-logo';
+    badge.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:var(--line2);flex:none;';
+    wrap.appendChild(badge);
+    wrap.appendChild(sel);
+  }
+  const val = sel.value;
+  if (sel.id === 'tgChat' || sel.id === 'trChat') {
+    badge.innerHTML = TG_LOGO_SVG;
+    badge.hidden = false;
+  } else if (!val) {
+    badge.hidden = true;
+  } else {
+    const p = accPlatform(val);
+    const svg = platformLogoSvg(p);
+    badge.innerHTML = svg || `<span style="font-size:12px;">${esc(PLATFORM_TEXT_ICONS[p] || '◎')}</span>`;
+    badge.hidden = false;
+  }
+}
+function syncAllAccountSelectLogos() {
+  ACCOUNT_SELECT_IDS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) syncSelectAccountLogo(el);
+  });
+}
+document.addEventListener('change', e => {
+  if (e.target && e.target.tagName === 'SELECT' && ACCOUNT_SELECT_IDS.has(e.target.id)) {
+    syncSelectAccountLogo(e.target);
+  }
+});
 let batchItems = [];
 let nasMode = 'manual';
 let nasCurrent = '';
@@ -5992,10 +7506,15 @@ let textAssetsCache = null;
 let textAssetsRequest = 0;
 
 const TAB_META = {
-  telegram: ['发到 Telegram', 'tabTelegram'], overview: ['概览', 'tabOverview'], manual: ['新建发帖', 'tabManual'], watch: ['自动取料', 'tabWatch'],
+  overview: ['概览', 'tabOverview'], manual: ['新建发帖', 'tabManual'], watch: ['自动取料', 'tabWatch'],
   text: ['文案库', 'tabText'], queue: ['发送队列', 'tabQueue'], history: ['历史记录', 'tabHistory'],
   analytics: ['数据分析', 'tabAnalytics'], settings: ['设置', 'tabSettings'], accounts: ['账号实况', 'tabAccounts'],
+  'account-mgr': ['账号管理', 'tabAccountMgr'],
+  users: ['用户管理', 'tabUsers'],
 };
+let currentUser = null;
+let usersCache = [];
+let usersMeta = { role_presets: {}, role_labels: {}, module_labels: {}, modules: [] };
 // TG-BEGIN
 let tgCfg = null, tgCur = '', tgParent = '', tgData = null, tgSel = new Map(), tgJobId = null, tgJobTimer = null;
 async function tgJson(url, opts) {
@@ -6018,14 +7537,17 @@ async function tgLoadSettings() {
     : '<span class="badge warn">未设置 Token</span>';
   document.getElementById('tgToken').placeholder = tgCfg.has_token ? `已保存 ${tgCfg.token_masked}，留空保持不变` : '在 Telegram 找 @BotFather → /newbot，复制它给的 Token 粘贴到这里';
   const tb = document.getElementById('tgChatsBody');
-  tb.innerHTML = tgCfg.chats.length ? tgCfg.chats.map((c, i) => `<tr><td>${esc(c.name)}</td><td><code>${esc(c.chat_id)}</code></td>
+  tb.innerHTML = tgCfg.chats.length ? tgCfg.chats.map((c, i) => `<tr><td>${tgChatLinkHtml(c.chat_id, c.name)}</td><td><code>${esc(c.chat_id)}</code></td>
     <td style="white-space:nowrap;"><a href="javascript:void(0)" onclick="tgTest(${i})">发测试消息</a> · <a href="javascript:void(0)" onclick="tgRenameChat(${i})">改名</a> · <a href="javascript:void(0)" onclick="tgRemoveChat(${i})" style="color:var(--bad);">删除</a></td></tr>`).join('')
     : '<tr><td colspan="3" class="empty">还没有发送目标。保存 Token 后点「查找机器人所在的群/频道」，或手动添加。</td></tr>';
   const sel = document.getElementById('tgChat');
   const prev = sel.value;
-  sel.innerHTML = tgCfg.chats.length ? tgCfg.chats.map(c => `<option value="${esc(c.chat_id)}">${esc(c.name)}</option>`).join('') : '<option value="">（先添加发送目标）</option>';
+  sel.innerHTML = tgCfg.chats.length ? tgCfg.chats.map(c => `<option value="${esc(c.chat_id)}">✈ ${esc(c.name)} (Telegram)</option>`).join('') : '<option value="">（先添加发送目标）</option>';
   if (prev && tgCfg.chats.some(c => c.chat_id === prev)) sel.value = prev;
-  document.getElementById('tgSetupCard').open = true;
+  const setupCard = document.getElementById('tgSetupCard');
+  if (setupCard) setupCard.open = true;
+  renderTelegramAccountsInTable();
+  syncAllAccountSelectLogos();
 }
 async function tgSaveToken() {
   const token = document.getElementById('tgToken').value.trim();
@@ -6081,7 +7603,7 @@ async function tgLoadDir(subpath) {
   try { d = await tgJson(`/api/telegram/browse?subpath=${encodeURIComponent(subpath || '')}&chat_id=${encodeURIComponent(chat)}`); }
   catch (e) { document.getElementById('tgList').innerHTML = `<div style="color:var(--bad);">${esc(e.message)}</div>`; return; }
   tgData = d; tgCur = d.current; tgParent = d.parent;
-  document.getElementById('tgPath').textContent = '/volume1/' + d.current;
+  document.getElementById('tgPath').textContent = '/' + d.current;
   document.getElementById('tgUpBtn').disabled = !d.current;
   tgRender();
 }
@@ -6186,7 +7708,7 @@ async function tgLoadHistory() {
   try { rows = await tgJson('/api/telegram/history?limit=60'); } catch { }
   window._tgHist = rows;
   document.getElementById('tgHistBody').innerHTML = rows.length ? rows.map((r, i) => `<tr>
-    <td style="white-space:nowrap;">${esc((r.sent_at || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(r.chat_name || r.chat_id)}</td>
+    <td style="white-space:nowrap;">${esc((r.sent_at || '').replace('T', ' ').slice(0, 16))}</td><td>${tgChatLinkHtml(r.chat_id, r.chat_name || r.chat_id)}</td>
     <td><code>${esc(r.rel_path)}</code></td><td class="num">${r.size_mb ?? ''} MB</td><td class="muted">${esc(r.note || '')}</td>
     <td><a href="javascript:void(0)" onclick="tgForget(${i})" title="删除这条记录后，这个文件可以再次发到该目标">允许重发</a></td></tr>`).join('')
     : '<tr><td colspan="6" class="empty">还没有发送记录</td></tr>';
@@ -6203,15 +7725,61 @@ async function tgLoadRules() {
   try { tgRules = await tgJson('/api/telegram/rules'); } catch (e) { return; }
   const tb = document.getElementById('tgRulesBody');
   tb.innerHTML = tgRules.length ? tgRules.map((r, i) => `<tr>
-    <td><b>${esc(r.name || '规则 #' + r.id)}</b><div class="muted">→ ${esc(r.chat_name)}</div></td>
-    <td style="min-width:180px;"><code>/volume1/${esc(r.nas_folder)}</code><div class="muted">每次 ${r.per_run} 个 · ${TG_ORDER[r.pick_order] || r.pick_order}${r.recursive ? '' : ' · 不含子文件夹'}</div></td>
-    <td style="white-space:nowrap;">${r.schedule_mode === 'slots' ? `每天 ${esc(r.time_slots)}` : `每 ${r.interval_value} ${TG_UNIT[r.interval_unit] || ''}<div class="muted">${esc(r.active_start)} ~ ${esc(r.active_end)}</div>`}<div class="muted">下次 ${r.enabled ? esc((r.next_run_at || '').replace('T', ' ').slice(5, 16)) : '—'}</div></td>
+    <td><b>${esc(r.name || '规则 #' + r.id)}</b><div class="muted">→ ${tgChatLinkHtml(r.chat_id, r.chat_name || r.chat_id)}</div></td>
+    <td style="min-width:180px;"><code>/${esc(r.nas_folder)}</code><div class="muted">每次 ${r.per_run} 个 · ${TG_ORDER[r.pick_order] || r.pick_order}${r.recursive ? '' : ' · 不含子文件夹'}</div></td>
+    <td style="white-space:nowrap;">${r.schedule_mode === 'slots' ? `每天 ${esc(r.time_slots)}` : `每 ${r.interval_value} ${TG_UNIT[r.interval_unit] || ''}<div class="muted">${activeText(r.active_start, r.active_end)}</div>`}<div class="muted">下次 ${r.enabled ? esc((r.next_run_at || '').replace('T', ' ').slice(5, 16)) : '—'}</div></td>
     <td style="white-space:nowrap;">${r.stock && r.stock.remaining != null ? `${r.stock.remaining} 个${r.stock.days != null ? `<div class="muted" style="${r.stock.days < 3 ? 'color:var(--warn)' : ''}">约够 ${r.stock.days} 天</div>` : ''}` : '<span class="muted">—</span>'}</td>
     <td style="min-width:180px;"><span class="badge ${r.enabled ? 'ok' : 'gray'}"><span class="dot"></span>${r.enabled ? '运行中' : '已暂停'}</span>${r.last_status ? `<div class="muted" style="margin-top:3px;">${esc((r.last_run_at || '').replace('T', ' ').slice(5, 16))} ${esc(r.last_status)}</div>` : ''}</td>
     <td style="white-space:nowrap;"><a href="javascript:void(0)" onclick="tgRuleRun(${i})">立即执行</a> · <a href="javascript:void(0)" onclick="tgRuleToggle(${i})">${r.enabled ? '暂停' : '启用'}</a> · <a href="javascript:void(0)" onclick="tgEditRule(${i})">编辑</a> · <a href="javascript:void(0)" onclick="tgRuleDelete(${i})" style="color:var(--bad);">删除</a></td></tr>`).join('')
     : '<tr><td colspan="6" class="empty">还没有 Telegram 自动取料规则，点右上角「新建规则」。</td></tr>';
 }
+let accActive = {};
+const ACTIVE_DEF = { on: true, start: '08:00', end: '23:30' };
+function isAllDay(a, b) { return (a || '00:00') === '00:00' && (b || '23:59') === '23:59'; }
+function accActiveOf(key) {
+  if (!key) return ACTIVE_DEF;
+  return accActive[key] || Object.entries(accActive).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1] || ACTIVE_DEF;
+}
+function accActiveText(key) { const a = accActiveOf(key); return a.on ? `${a.start} ~ ${a.end}` : '全天（已关闭限制）'; }
+async function loadAccActive() {
+  try { accActive = await fetch('/api/account-active-hours', { cache: 'no-store' }).then(r => r.json()) || {}; } catch {}
+  updateActiveInfo();
+}
+function updateActiveInfo() {
+  const w = document.getElementById('watchActiveInfo'), wa = document.getElementById('watchAccount');
+  if (w && wa) w.textContent = accActiveText(wa.value);
+  const t = document.getElementById('trActiveInfo'), tc = document.getElementById('trChat');
+  if (t && tc) t.textContent = tc.value ? accActiveText('tg:' + tc.value) : '—';
+}
+document.addEventListener('change', e => { if (e.target && (e.target.id === 'watchAccount' || e.target.id === 'trChat')) updateActiveInfo(); });
+function accActiveCell(key) {
+  const a = accActiveOf(key), k = esc(key).replace(/'/g, '&#39;');
+  return `<div class="acc-active" data-key="${esc(key)}">
+    <label class="switch" title="${a.on ? '只在设定时段内发帖' : '全天 24 小时都会发'}"><input type="checkbox" ${a.on ? 'checked' : ''} onchange="saveAccActive(this)"><span class="slider"></span></label>
+    <span class="acc-active-times ${a.on ? '' : 'times-off'}"><input type="time" value="${a.start}" onchange="saveAccActive(this)"> ~ <input type="time" value="${a.end}" onchange="saveAccActive(this)"></span>
+    ${a.on ? '' : '<span class="muted" style="font-size:12px;">全天</span>'}
+  </div>`;
+}
+async function saveAccActive(el) {
+  const box = el.closest('.acc-active');
+  const key = box.getAttribute('data-key');
+  const [on] = box.querySelectorAll('input[type=checkbox]');
+  const [st, en] = box.querySelectorAll('input[type=time]');
+  try {
+    const r = await fetch('/api/account-active-hours', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, on: on.checked, start: st.value || '08:00', end: en.value || '23:30' }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '保存失败');
+    accActive[key] = { on: d.on, start: d.start, end: d.end };
+    box.outerHTML = accActiveCell(key);
+    updateActiveInfo();
+    toast('活跃时段已保存，相关取料规则已同步', 'success');
+    if (typeof loadWatchRules === 'function') loadWatchRules();
+  } catch (e) { alert(e.message || '保存失败'); }
+}
+function activeText(a, b) { return isAllDay(a, b) ? '全天' : `${esc(a || '00:00')} ~ ${esc(b || '23:59')}`; }
 function tgRuleModeUi() {
+  if (typeof updateActiveInfo === 'function') updateActiveInfo();
   const slots = document.getElementById('trMode').value === 'slots';
   document.getElementById('trIntervalBox').style.display = slots ? 'none' : 'contents';
   document.getElementById('trSlotsBox').style.display = slots ? 'contents' : 'none';
@@ -6229,7 +7797,7 @@ function tgEditRule(i) {
   v('trPerRun', r?.per_run || 1); v('trOrder', r?.pick_order || 'random');
   v('trNextRun', r?.next_run_at ? r.next_run_at.slice(0, 16) : '');
   v('trMode', r?.schedule_mode || 'interval'); v('trInterval', r?.interval_value ?? 60); v('trUnit', r?.interval_unit || 'minutes');
-  v('trStart', r?.active_start || '08:00'); v('trEnd', r?.active_end || '23:30'); v('trSlots', r?.time_slots || '');
+  v('trSlots', r?.time_slots || '');
   v('trJitter', r?.jitter_mins ?? 3); v('trCaption', r?.caption_pool || '');
   c('trAlbum', r ? r.album : 1); c('trCompress', r ? r.compress : 1); c('trEnabled', r ? r.enabled : 1);
   tgRuleModeUi();
@@ -6253,7 +7821,7 @@ async function tgSaveRule() {
     name: g('trName').value, chat_id: g('trChat').value, nas_folder: g('trFolder').value, recursive: g('trRecursive').checked,
     per_run: g('trPerRun').value, pick_order: g('trOrder').value, next_run_at: g('trNextRun').value || null,
     schedule_mode: g('trMode').value, interval_value: g('trInterval').value, interval_unit: g('trUnit').value,
-    active_start: g('trStart').value, active_end: g('trEnd').value, time_slots: g('trSlots').value, jitter_mins: g('trJitter').value,
+    time_slots: g('trSlots').value, jitter_mins: g('trJitter').value,
     caption_pool: g('trCaption').value, album: g('trAlbum').checked, compress: g('trCompress').checked, enabled: g('trEnabled').checked,
   };
   if (!body.nas_folder) return alert('请选择 NAS 文件夹');
@@ -6272,14 +7840,39 @@ async function tgRuleDelete(i) {
   if (!confirm(`删除规则「${tgRules[i].name || '#' + tgRules[i].id}」？发送记录会保留。`)) return;
   try { await tgJson(`/api/telegram/rules/${tgRules[i].id}`, { method: 'DELETE' }); tgLoadRules(); } catch (e) { alert(e.message); }
 }
-setInterval(() => { if (currentTab === 'telegram') tgLoadRules(); }, 15000);
-const _tgOrigSwitchTab = switchTab;
-switchTab = function (tab) { _tgOrigSwitchTab(tab); if (currentTab === 'telegram') tgInit(); };
+setInterval(() => { if (currentTab === 'watch') tgLoadRules(); }, 15000);
+function showManualPlatform(mode) {
+  const isTg = mode === 'telegram';
+  const sp = document.getElementById('manualSocialPanel');
+  const tp = document.getElementById('manualTgPanel');
+  if (sp) sp.hidden = isTg;
+  if (tp) tp.hidden = !isTg;
+  const b1 = document.getElementById('manualModeSocial');
+  const b2 = document.getElementById('manualModeTelegram');
+  if (b1) { b1.setAttribute('aria-pressed', String(!isTg)); b1.classList.toggle('sec', isTg); }
+  if (b2) { b2.setAttribute('aria-pressed', String(isTg)); b2.classList.toggle('sec', !isTg); }
+  if (isTg) tgInit();
+  syncAllAccountSelectLogos();
+}
 // TG-END
+function hasPerm(mod) {
+  if (!currentUser) return true;
+  if (currentUser.role === 'admin') return true;
+  return Array.isArray(currentUser.permissions) && currentUser.permissions.includes(mod);
+}
+function firstAllowedTab() {
+  if (!currentUser || !Array.isArray(currentUser.permissions) || !currentUser.permissions.length) return 'overview';
+  for (const k of ['overview', 'queue', 'history', 'accounts', 'analytics', 'manual', 'watch', 'text', 'telegram', 'account-mgr', 'settings', 'users']) {
+    if (hasPerm(k)) return k;
+  }
+  return 'overview';
+}
 function switchTab(tab) {
   if (tab === 'weekly') tab = 'queue';
   if (tab === 'ai') tab = 'settings';
+  if (tab === 'telegram') { switchTab('manual'); showManualPlatform('telegram'); return; }
   if (!TAB_META[tab]) tab = 'overview';
+  if (currentUser && !hasPerm(tab)) tab = firstAllowedTab();
   currentTab = tab;
   for (const [key, [, id]] of Object.entries(TAB_META)) {
     document.getElementById(id).hidden = key !== tab;
@@ -6287,19 +7880,47 @@ function switchTab(tab) {
     if (nav) nav.classList.toggle('active', key === tab);
   }
   document.getElementById('pageTitle').textContent = TAB_META[tab][0];
-  document.title = TAB_META[tab][0] + ' · X 发帖后台';
+  document.title = TAB_META[tab][0] + ' · AutoSocial';
   try { history.replaceState(null, '', '#' + tab); } catch {}
   window.scrollTo(0, 0);
   if (tab === 'overview') renderOverview();
   if (tab === 'manual') updateBatchUi();
   if (tab === 'queue') { loadPosts(); loadCalendar(); }
   if (tab === 'analytics') { loadSummary(); loadAnalytics(); loadHeatmap(); initAiPlan(); }
-  if (tab === 'watch') loadWatchRules();
+  if (tab === 'watch') { loadWatchRules(); tgLoadSettings().then(() => { tgLoadRules(); syncAllAccountSelectLogos(); }); }
   if (tab === 'history') loadHistory();
   if (tab === 'text') loadQueueGroups().then(loadTextAssets);
   if (tab === 'watch') loadQueueGroups();
-  if (tab === 'settings') { loadAiSettings(); openBufferModal(); loadMediaSettings(); loadSystemSettings(); }
+  if (tab === 'account-mgr' || tab === 'watch') loadAccActive().then(() => { if (tab === 'account-mgr') { loadAccounts(); renderTelegramAccountsInTable(); } });
+  if (tab === 'account-mgr') { openBufferModal(); loadAccounts(); loadAnalysisSources(); tgLoadSettings(); }
+  if (tab === 'settings') { loadAiSettings(); loadMediaSettings(); loadSystemSettings(); }
   if (tab === 'accounts') loadAccountsLive();
+  if (tab === 'users') loadUsers();
+}
+async function changeAdminPassword(event) {
+  event.preventDefault();
+  const next = document.getElementById('adminNewPassword').value;
+  const confirm = document.getElementById('adminConfirmPassword').value;
+  const status = document.getElementById('adminPasswordStatus');
+  if (next !== confirm) { status.textContent = '两次输入的新密码不一致。'; return; }
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  button.disabled = true;
+  status.textContent = '正在保存…';
+  try {
+    const response = await fetch('/api/admin-password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_password: next }), cache: 'no-store'
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || '修改失败。');
+    event.currentTarget.reset();
+    status.textContent = '密码已修改。正在重新登录…';
+    setTimeout(() => { window.location.reload(); }, 500);
+  } catch (error) {
+    status.textContent = error.message || '无法修改管理员密码。';
+  } finally {
+    button.disabled = false;
+  }
 }
 function showAiSettings(data, saved = false) {
   const form = document.getElementById('aiSettingsForm');
@@ -6358,7 +7979,7 @@ async function importTextPosts(button) {
   const status = document.getElementById('textAssetStatus');
   if (!account) { status.textContent = '请先选择要同步的账号。'; return; }
   button.disabled = true;
-  status.textContent = '正在同步 X 主页推文…';
+  status.textContent = '正在同步历史帖文…';
   try {
     const response = await fetch('/api/analytics/sync/' + encodeURIComponent(account), { method: 'POST' });
     const result = await response.json();
@@ -6532,7 +8153,7 @@ async function loadPlanningSuggestions(explain) {
     output.replaceChildren();
     const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
     const hour = n => String(n).padStart(2, '0') + ':00';
-    for (const [key, label] of [['times', '发布时间（新加坡时间）'], ['media', '媒体素材'], ['texts', '文案']]) {
+    for (const [key, label] of [['times', '发布时间（服务器时区）'], ['media', '媒体素材'], ['texts', '文案']]) {
       const heading = document.createElement('h3');
       heading.textContent = label;
       output.append(heading);
@@ -7025,7 +8646,7 @@ function openNasModal(mode, start = '') {
   loadNasDir(start);
 }
 async function nasMkdir() {
-  const name = prompt(`在 /volume1/${nasCurrent || ''} 下新建文件夹，名称：`, '超长视频')?.trim();
+  const name = prompt(`在 /${nasCurrent || ''} 下新建文件夹，名称：`, '超长视频')?.trim();
   if (!name) return;
   try {
     const d = await postJson('/api/nas-mkdir', { parent: nasCurrent, name });
@@ -7037,9 +8658,9 @@ function closeNasModal() {
 }
 function updateNasCount() {
   if (nasMode === 'longdir') {
-    document.getElementById('nasSelCount').innerText = nasCurrent ? `超长视频将移到：/volume1/${nasCurrent}/` : '请进入或新建一个文件夹';
+    document.getElementById('nasSelCount').innerText = nasCurrent ? `超长视频将移到：/${nasCurrent}/` : '请进入或新建一个文件夹';
   } else if (nasMode === 'folder') {
-    document.getElementById('nasSelCount').innerText = nasCurrent ? `当前文件夹: /volume1/${nasCurrent}` : '请进入要监听的文件夹';
+    document.getElementById('nasSelCount').innerText = nasCurrent ? `当前文件夹: /${nasCurrent}` : '请进入要监听的文件夹';
   } else {
     document.getElementById('nasSelCount').innerText = nasSelected.size ? `已选 ${nasSelected.size} 个文件` : '未选择文件';
   }
@@ -7050,7 +8671,7 @@ async function loadNasDir(subpath) {
   const data = await r.json();
   nasCurrent = data.current;
   nasParent = data.parent;
-  document.getElementById('nasCurPath').innerText = '/volume1/' + data.current;
+  document.getElementById('nasCurPath').innerText = '/' + data.current;
   updateNasCount();
   const box = document.getElementById('nasList');
   let html = '';
@@ -7059,18 +8680,41 @@ async function loadNasDir(subpath) {
       <span>📁 ${d.name}</span><span class="muted">进入 &gt;</span>
     </div>`;
   });
-  if (nasMode !== 'folder' && nasMode !== 'longdir') {
-    data.files.forEach(f => {
-      const checked = nasSelected.has(f.rel_path) ? 'checked' : '';
-      const icon = f.is_video ? '🎬' : '🖼️';
-      html += `<label class="nas-item">
-        <span><input type="checkbox" name="nasPick" ${checked} onchange="toggleNasFile('${f.rel_path.replace(/'/g, "\\'")}', '${f.name.replace(/'/g, "\\'")}', ${f.size_mb}, this.checked)"> ${icon} ${f.name}</span>
-        <span class="muted">${f.size_mb} MB</span>
-      </label>`;
-    });
-  } else if (data.files.length) {
-    html += `<div class="muted" style="padding:10px;">当前目录共有 ${data.files.length} 个媒体文件</div>`;
+  const isFolderPick = (nasMode === 'folder' || nasMode === 'longdir');
+  if (isFolderPick && data.files.length) {
+    html += `<div class="muted" style="padding:8px 12px;background:#f8fafc;border-bottom:1px solid #f1f5f9;font-size:12.5px;">当前目录共有 ${data.files.length} 个媒体文件（可点击缩略图或「预览」查看）</div>`;
   }
+  data.files.forEach(f => {
+    const checked = nasSelected.has(f.rel_path) ? 'checked' : '';
+    const relArg = esc(f.rel_path).replace(/'/g, "\\'");
+    const nameArg = esc(f.name).replace(/'/g, "\\'");
+    const thumbUrl = '/api/nas-media/thumb?subpath=' + encodeURIComponent(f.rel_path);
+    const thumbHtml = `<div class="thumb nas-thumb" onclick="event.preventDefault();event.stopPropagation();openNasMediaPreview('${relArg}', '${nameArg}')" title="点击预览 / 播放">${f.is_video ? '<span class="play">▶</span>' : ''}<img loading="lazy" src="${thumbUrl}" alt="" onerror="this.parentElement.classList.add('none');this.remove();"></div>`;
+    if (!isFolderPick) {
+      html += `<div class="nas-file-row">
+        <label class="nas-file-main">
+          <input type="checkbox" name="nasPick" ${checked} onchange="toggleNasFile('${relArg}', '${nameArg}', ${f.size_mb}, this.checked)">
+          ${thumbHtml}
+          <span class="nas-file-name" title="${esc(f.name)}">${esc(f.name)}</span>
+        </label>
+        <div style="display:flex;align-items:center;gap:8px;flex:none;">
+          <span class="muted" style="font-size:12px;">${f.size_mb} MB</span>
+          <button type="button" class="sec sm" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">预览</button>
+        </div>
+      </div>`;
+    } else {
+      html += `<div class="nas-file-row">
+        <div class="nas-file-main" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">
+          ${thumbHtml}
+          <span class="nas-file-name" title="${esc(f.name)}">${esc(f.name)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex:none;">
+          <span class="muted" style="font-size:12px;">${f.size_mb} MB</span>
+          <button type="button" class="sec sm" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">预览</button>
+        </div>
+      </div>`;
+    }
+  });
   if (!html) html = '<div class="muted" style="padding:16px;">该目录下没有子文件夹或图片/视频文件</div>';
   box.innerHTML = html;
 }
@@ -7081,7 +8725,7 @@ function toggleNasFile(relPath, name, sizeMb, checked) {
 }
 function confirmNasSelect() {
   if (nasMode === 'longdir') {
-    if (!nasCurrent || !nasCurrent.includes('/')) { alert('请选择共享文件夹里面的一个子文件夹（不能直接选 /volume1 或共享文件夹本身）'); return; }
+    if (!nasCurrent) { alert('请选择媒体根目录下的子文件夹'); return; }
     document.getElementById('msLongDir').value = nasCurrent;
     closeNasModal();
     saveMediaSettings();
@@ -7115,23 +8759,27 @@ async function loadWatchRules() {
   tb.innerHTML = rows.map(r => `
     <tr>
       <td>${accBadgeHtml(r.account)}<div class="muted" style="margin-top:3px;">${esc(r.queue_group || '默认队列')}</div></td>
-      <td style="min-width:200px;"><code>/volume1/${esc(r.nas_folder)}</code>${r.caption_category ? `<div class="muted" style="margin-top:3px;">文案分类：${esc(r.caption_category)}</div>` : ''}${r.delete_after_hours > 0 ? `<div class="muted">发后 ${r.delete_after_hours}h 内随机删</div>` : ''}</td>
-      <td style="white-space:nowrap;">${r.schedule_mode === 'slots' ? `每天 ${esc(r.time_slots || '-')}` : `每 ${r.interval_value || r.interval_hours} ${UNIT_LABELS[r.interval_unit || "minutes"] || "分钟"}<div class="muted">${r.active_start || '00:00'} ~ ${r.active_end || '23:59'}</div>`}<div class="muted">下次 ${relDay(r.next_run_at)}</div></td>
+      <td style="min-width:200px;"><code class="path">/${esc(r.nas_folder).replaceAll('/', '/<wbr>')}</code>${r.caption_category ? `<div class="muted" style="margin-top:3px;">文案分类：${esc(r.caption_category)}</div>` : ''}${r.delete_after_hours > 0 ? `<div class="muted">发后 ${r.delete_after_hours}h 内随机删</div>` : ''}</td>
+      <td style="white-space:nowrap;">${r.schedule_mode === 'slots' ? `每天 ${esc(r.time_slots || '-')}` : `每 ${r.interval_value || r.interval_hours} ${UNIT_LABELS[r.interval_unit || "minutes"] || "分钟"}<div class="muted">${activeText(r.active_start, r.active_end)}</div>`}<div class="muted">下次 ${relDay(r.next_run_at)}</div></td>
       <td style="white-space:nowrap;">${r.stock && r.stock.remaining != null ? `<div>${stockText(r.stock)}</div>` : ''}已用 ${r.used_count}${r.too_long_count ? ` · <span style="color:var(--warn);">超长 ${r.too_long_count}</span>` : ''}<div class="muted"><a href="javascript:void(0)" onclick="showFps('${esc(r.account)}')">查看</a> · <a href="javascript:void(0)" onclick="clearFps('${esc(r.account)}')">重置</a></div></td>
       <td style="min-width:180px;">
         ${r.enabled && r.ai && r.ai.active ? modeBadge(r.ai, r.account) : `<span class="badge ${r.enabled ? 'ok' : 'gray'}"><span class="dot"></span>${r.enabled ? '运行中' : '已暂停'}</span>`}
         ${r.last_note ? `<div class="muted" style="margin-top:4px;word-break:break-all;">${esc(r.last_note)}</div>` : ''}
       </td>
-      <td style="white-space:nowrap;">
+      <td><div class="row-actions">
+        <button type="button" class="sec sm" onclick="openWatchPreview(${r.id})">预览下一条</button>
         <button type="button" class="sec sm" onclick="runWatchNow(${r.id})">立即取 1 条</button>
-        <button type="button" class="ghost sm" onclick="editWatchRule(${r.id})">编辑</button>
-        <button type="button" class="ghost sm" onclick="toggleWatch(${r.id})">${r.enabled ? '暂停' : '启用'}</button>
-        <button type="button" class="del" onclick="delWatch(${r.id})">删除</button>
-      </td>
+        <span class="links">
+          <button type="button" class="ghost sm" onclick="editWatchRule(${r.id})">编辑</button>
+          <button type="button" class="ghost sm" onclick="toggleWatch(${r.id})">${r.enabled ? '暂停' : '启用'}</button>
+          <button type="button" class="ghost sm" style="color:var(--bad);" onclick="delWatch(${r.id})">删除</button>
+        </span>
+      </div></td>
     </tr>`).join('');
   if (currentTab === 'overview') renderOverview();
 }
 function toggleWatchMode() {
+  if (typeof updateActiveInfo === 'function') updateActiveInfo();
   const m = document.getElementById('watchMode').value;
   document.getElementById('watchIntervalBox').style.display = m === 'interval' ? 'contents' : 'none';
   document.getElementById('watchSlotsBox').style.display = m === 'slots' ? 'contents' : 'none';
@@ -7156,8 +8804,6 @@ function editWatchRule(id) {
   document.getElementById('watchDelJitterMins').value = (r.del_jitter_minutes !== undefined && r.del_jitter_minutes !== null) ? r.del_jitter_minutes : 30;
   document.getElementById('watchMode').value = r.schedule_mode || 'interval';
   document.getElementById('watchSlots').value = r.time_slots || '';
-  document.getElementById('watchActiveStart').value = r.active_start || '08:00';
-  document.getElementById('watchActiveEnd').value = r.active_end || '23:30';
   document.getElementById('watchGroup').value = r.queue_group || '默认队列';
   toggleWatchMode();
   document.getElementById('watchSubmitBtn').innerText = '保存修改';
@@ -7178,8 +8824,6 @@ function cancelEditWatch() {
   document.getElementById('watchDelJitterMins').value = '30';
   document.getElementById('watchMode').value = 'interval';
   document.getElementById('watchSlots').value = '';
-  document.getElementById('watchActiveStart').value = '08:00';
-  document.getElementById('watchActiveEnd').value = '23:30';
   toggleWatchMode();
   document.getElementById('watchSubmitBtn').innerText = '添加自动取料规则';
   document.getElementById('watchFormTitle').textContent = '新建自动取料规则';
@@ -7202,8 +8846,6 @@ async function createWatchRule(e) {
   fd.append('del_jitter_minutes', document.getElementById('watchDelJitterMins').value || '0');
   fd.append('schedule_mode', document.getElementById('watchMode').value);
   fd.append('time_slots', document.getElementById('watchSlots').value || '');
-  fd.append('active_start', document.getElementById('watchActiveStart').value || '00:00');
-  fd.append('active_end', document.getElementById('watchActiveEnd').value || '23:59');
   fd.append('queue_group', document.getElementById('watchGroup').value || '默认队列');
   const url = editingWatchId ? `/api/watch-rules/${editingWatchId}` : '/api/watch-rules';
   const method = editingWatchId ? 'PUT' : 'POST';
@@ -7220,6 +8862,128 @@ async function createWatchRule(e) {
 async function runWatchNow(id) {
   await fetch(`/api/watch-rules/${id}/run-now`, { method: 'POST' });
   setTimeout(() => { loadWatchRules(); loadPosts(); }, 2500);
+}
+let wpState = { ruleId: null, offset: 0, enabled: false, candidate: null, hasNext: false };
+async function openWatchPreview(ruleId, offset = 0) {
+  wpState.ruleId = ruleId;
+  wpState.offset = Math.max(0, offset);
+  wpState.candidate = null;
+  document.getElementById('watchPreviewModal').style.display = 'flex';
+  document.getElementById('wpBody').innerHTML = '<div class="muted" style="padding:28px;text-align:center;">正在检索下一条可用素材…</div>';
+  document.getElementById('wpCaptionWrap').hidden = true;
+  document.getElementById('wpPrevBtn').hidden = true;
+  document.getElementById('wpNextBtn').hidden = true;
+  document.getElementById('wpSendBtn').hidden = true;
+  document.getElementById('wpPauseBtn').hidden = true;
+  document.getElementById('wpRunningHint').hidden = true;
+  try {
+    const r = await fetch(`/api/watch-rules/${ruleId}/preview-next?offset=${wpState.offset}`);
+    const d = await r.json();
+    if (!r.ok) {
+      document.getElementById('wpBody').innerHTML = `<div class="muted" style="padding:24px;text-align:center;color:var(--bad);">${esc(d.detail || '加载失败')}</div>`;
+      return;
+    }
+    wpState.enabled = !!d.enabled;
+    wpState.candidate = d.candidate;
+    wpState.hasNext = !!d.has_next;
+    document.getElementById('wpAccountBadge').innerHTML = accBadgeHtml(d.account);
+    document.getElementById('wpStatusBadge').innerHTML = d.enabled
+      ? '<span class="badge ok"><span class="dot"></span>运行中</span>'
+      : '<span class="badge gray"><span class="dot"></span>已暂停</span>';
+    document.getElementById('wpIndexLabel').textContent = d.candidate ? `第 ${wpState.offset + 1} 个候选` : '';
+    const prevBtn = document.getElementById('wpPrevBtn');
+    const nextBtn = document.getElementById('wpNextBtn');
+    const sendBtn = document.getElementById('wpSendBtn');
+    const pauseBtn = document.getElementById('wpPauseBtn');
+    const runHint = document.getElementById('wpRunningHint');
+    prevBtn.hidden = wpState.offset <= 0;
+    nextBtn.hidden = !d.candidate;
+    nextBtn.disabled = !d.has_next;
+    nextBtn.textContent = d.has_next ? '看下一个 →' : '没有更多了';
+    if (!d.candidate) {
+      document.getElementById('wpBody').innerHTML = '<div class="muted" style="padding:28px;text-align:center;">该监听目录暂时没有更多可用新素材。</div>';
+      return;
+    }
+    const c = d.candidate;
+    const url = '/api/nas-media/file?subpath=' + encodeURIComponent(c.rel_path);
+    const durTxt = c.duration_sec != null ? ` · 时长 ${Math.floor(c.duration_sec/60)}:${String(Math.floor(c.duration_sec%60)).padStart(2,'0')}` : '';
+    const mediaHtml = c.is_video
+      ? `<video src="${url}" controls playsinline style="max-width:100%;max-height:46vh;border-radius:8px;background:#000;"></video>`
+      : `<img src="${url}" style="max-width:100%;max-height:46vh;border-radius:8px;">`;
+    document.getElementById('wpBody').innerHTML = `
+      <div style="text-align:center;background:#0f172a0a;border-radius:10px;padding:10px;">${mediaHtml}</div>
+      <div class="muted" style="margin-top:8px;font-size:12.5px;word-break:break-all;">
+        <b>${esc(c.file_name)}</b> · ${c.size_mb} MB${durTxt} · 指纹 <code>${esc(c.sha256.slice(0, 10))}</code><br>
+        路径：<code>/${esc(c.rel_path)}</code>
+      </div>`;
+    const capWrap = document.getElementById('wpCaptionWrap');
+    const capEl = document.getElementById('wpCaption');
+    capWrap.hidden = false;
+    capEl.value = c.caption || '';
+    capEl.readOnly = d.enabled;
+    document.getElementById('wpCaptionHint').textContent = d.enabled
+      ? (c.cooldown_note ? `（${c.cooldown_note}）` : '（只读预览）')
+      : `（发送前可直接修改${c.cooldown_note ? ' · ' + c.cooldown_note : ''}）`;
+    if (d.enabled) {
+      runHint.hidden = false;
+      pauseBtn.hidden = false;
+      sendBtn.hidden = true;
+    } else {
+      runHint.hidden = true;
+      pauseBtn.hidden = true;
+      sendBtn.hidden = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = '发送这一条';
+    }
+  } catch (e) {
+    document.getElementById('wpBody').innerHTML = '<div class="muted" style="padding:24px;text-align:center;color:var(--bad);">加载失败，请重试</div>';
+  }
+}
+function closeWatchPreview() {
+  document.getElementById('wpBody').innerHTML = '';
+  document.getElementById('watchPreviewModal').style.display = 'none';
+}
+function stepWatchPreview(delta) {
+  if (!wpState.ruleId) return;
+  openWatchPreview(wpState.ruleId, Math.max(0, wpState.offset + delta));
+}
+async function pauseAndKeepPreview() {
+  if (!wpState.ruleId) return;
+  await fetch(`/api/watch-rules/${wpState.ruleId}/toggle`, { method: 'POST' });
+  toast('已暂停该自动取料规则', 'success');
+  loadWatchRules();
+  openWatchPreview(wpState.ruleId, wpState.offset);
+}
+async function sendWatchCandidate() {
+  if (!wpState.ruleId || !wpState.candidate) return;
+  const btn = document.getElementById('wpSendBtn');
+  btn.disabled = true;
+  btn.textContent = '发送中…';
+  try {
+    const r = await fetch(`/api/watch-rules/${wpState.ruleId}/send-candidate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rel_path: wpState.candidate.rel_path,
+        caption: document.getElementById('wpCaption').value,
+      }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toast(d.detail || '发送失败', 'error');
+      btn.disabled = false;
+      btn.textContent = '发送这一条';
+      return;
+    }
+    toast(`已加入发送：${d.file_name}`, 'success');
+    loadWatchRules();
+    loadPosts();
+    openWatchPreview(wpState.ruleId, wpState.offset);
+  } catch (e) {
+    toast('发送失败', 'error');
+    btn.disabled = false;
+    btn.textContent = '发送这一条';
+  }
 }
 async function toggleWatch(id) {
   await fetch(`/api/watch-rules/${id}/toggle`, { method: 'POST' });
@@ -7244,18 +9008,87 @@ async function clearFps(acc) {
   await fetch(`/api/fingerprints/${acc}`, { method: 'DELETE' });
   loadWatchRules();
 }
+let activeAccTagFilter = '';
+let activeLiveTagFilter = '';
+function renderAccountTagsCell(key, tags) {
+  const list = Array.isArray(tags) ? tags : [];
+  const chips = list.map(t => `<span class="acct-tag-chip">#${esc(t)}</span>`).join('');
+  const btnText = list.length ? '编辑' : '+ 标签';
+  const safeKey = esc(key).replace(/'/g, "\\'");
+  const safeCur = esc(list.join(', ')).replace(/'/g, "\\'");
+  return `<div class="acct-tags">${chips}<button type="button" class="acct-tag-add" onclick="editAccountTags('${safeKey}', '${safeCur}')">${btnText}</button></div>`;
+}
+async function editAccountTags(key, currentStr) {
+  const input = prompt(`为账号 [${key}] 设置标签（多个标签用逗号分隔，留空则清除）：`, currentStr || '');
+  if (input === null) return;
+  try {
+    const r = await fetch(`/api/accounts/${encodeURIComponent(key)}/tags`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: input }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(d.detail || '保存标签失败', 'error'); return; }
+    toast(d.tags && d.tags.length ? `已更新标签：${d.tags.join('、')}` : '已清空标签', 'success');
+    await loadAccounts();
+    if (key.startsWith('tg:')) await tgLoadSettings();
+    if (accLiveData) loadAccountsLive(false);
+  } catch (e) {
+    toast('保存标签失败', 'error');
+  }
+}
+function renderAccTagFilterBar() {
+  const bar = document.getElementById('accTagFilterBar');
+  const tb = document.getElementById('accTableBody');
+  if (!bar || !tb) return;
+  const counts = {};
+  Object.values(accountsMeta || {}).forEach(a => (a.tags || []).forEach(t => { counts[t] = (counts[t] || 0) + 1; }));
+  if (tgCfg && Array.isArray(tgCfg.chats)) {
+    tgCfg.chats.forEach(c => (c.tags || []).forEach(t => { counts[t] = (counts[t] || 0) + 1; }));
+  }
+  const tags = Object.keys(counts).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  if (activeAccTagFilter && !counts[activeAccTagFilter]) activeAccTagFilter = '';
+  if (!tags.length) {
+    bar.hidden = true;
+    bar.innerHTML = '';
+  } else {
+    bar.hidden = false;
+    bar.innerHTML = `<span class="muted" style="font-size:12px;">按标签筛选：</span>` +
+      `<button type="button" class="tag-pill ${!activeAccTagFilter ? 'active' : ''}" onclick="setAccTagFilter('')">全部</button>` +
+      tags.map(t => {
+        const st = esc(t).replace(/'/g, "\\'");
+        return `<button type="button" class="tag-pill ${activeAccTagFilter === t ? 'active' : ''}" onclick="setAccTagFilter('${st}')">#${esc(t)} <span style="opacity:.75;">${counts[t]}</span></button>`;
+      }).join('');
+  }
+  tb.querySelectorAll('tr[data-acc-tags]').forEach(tr => {
+    if (!activeAccTagFilter) { tr.hidden = false; return; }
+    const rowTags = (tr.getAttribute('data-acc-tags') || '').split('\u001f').filter(Boolean);
+    tr.hidden = !rowTags.includes(activeAccTagFilter);
+  });
+}
+function setAccTagFilter(tag) {
+  activeAccTagFilter = tag || '';
+  renderAccTagFilterBar();
+}
+function setLiveTagFilter(tag) {
+  activeLiveTagFilter = tag || '';
+  renderAccountsLive();
+}
 async function loadAccounts() {
   const res = await fetch('/api/accounts').then(x => x.json());
   accountsList = res.map(a => a.name);
   accountsMeta = Object.fromEntries(res.map(a => [a.name, a]));
+  if (currentTab === 'account-mgr') loadAnalysisSources();
   const tb = document.getElementById('accTableBody');
   if (!res.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">暂无账号。请先在上方保存 Buffer API Key，再点「从 Buffer 同步 X 频道」。</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" class="empty">暂无发布账号，请先选择上方的连接方式。</td></tr>';
   } else {
     tb.innerHTML = res.map(a => `
-      <tr>
-        <td>${accBadgeHtml(a.name)}</td>
-        <td>${a.platform === 'bsky' ? `<span class="badge ok"><span class="dot"></span>Bluesky 直连</span> <span class="muted">@${esc(a.bsky_handle)}</span> <select onchange="updateBskyLabel('${esc(a.name)}', this.value)" style="padding:2px 6px;font-size:12px;margin-left:4px;"><option value="sexual" ${a.bsky_self_label==='sexual'?'selected':''}>sexual</option><option value="porn" ${a.bsky_self_label==='porn'?'selected':''}>porn</option><option value="nudity" ${a.bsky_self_label==='nudity'?'selected':''}>nudity</option><option value="" ${!a.bsky_self_label?'selected':''}>无标签</option></select>` : (a.buffer_channel_id ? `<span class="badge ok"><span class="dot"></span>${esc(a.buffer_account || '已绑定')}</span> <span class="muted">${esc(a.buffer_channel_id)}</span>` : '<span class="badge warn">未绑定 Buffer</span>')}</td>
+      <tr data-acc-tags="${esc((a.tags || []).join('\u001f'))}">
+        <td><a class="acc-link" href="${esc(accProfileUrl(a))}" target="_blank" rel="noopener" title="打开账号主页">${accAvatarHtml(a.avatar, a.name)}<span style="display:inline-flex;flex-direction:column;min-width:0;"><span>${accBadgeHtml(a.name, false)}</span>${a.display_name && a.display_name.toLowerCase() !== a.name.toLowerCase() ? `<span class="muted" style="font-size:12px;margin-top:2px;line-height:1.2;">${esc(a.display_name)}</span>` : ''}</span></a></td>
+        <td>${renderAccountTagsCell(a.name, a.tags)}</td>
+        <td>${a.platform === 'bsky' ? `<span class="badge ok"><span class="dot"></span>Bluesky 直连</span> <span class="muted">@${esc(a.bsky_handle)}</span> <select onchange="updateBskyLabel('${esc(a.name)}', this.value)" style="padding:2px 6px;font-size:12px;margin-left:4px;"><option value="sexual" ${a.bsky_self_label==='sexual'?'selected':''}>sexual</option><option value="porn" ${a.bsky_self_label==='porn'?'selected':''}>porn</option><option value="nudity" ${a.bsky_self_label==='nudity'?'selected':''}>nudity</option><option value="" ${!a.bsky_self_label?'selected':''}>无标签</option></select>` : (a.buffer_channel_id ? `<span class="badge ok"><span class="dot"></span>${esc(a.buffer_account ? 'Buffer · ' + a.buffer_account : 'Buffer')}</span> <span class="muted">${esc(a.buffer_channel_id)}</span>` : '<span class="badge warn">未绑定 Buffer</span>')}</td>
+        <td>${accActiveCell(a.name)}</td>
         <td class="num">${a.pending}</td>
         <td class="num">${a.sent}</td>
         <td class="muted" style="white-space:nowrap;">${fmtDt(a.updated_at)}</td>
@@ -7291,63 +9124,84 @@ async function loadAccounts() {
     if (accountsList.includes(cur)) el.value = cur;
   });
   renderBatch();
+  renderTelegramAccountsInTable();
+  syncAllAccountSelectLogos();
 }
-function buildAccLoginCmd(rawName) {
-  const name = (rawName || '').trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'new_account';
-  const base = window.location.origin;
-  return `python3 -m venv /tmp/x-auth-venv && /tmp/x-auth-venv/bin/pip install -q playwright && /tmp/x-auth-venv/bin/playwright install chromium && /tmp/x-auth-venv/bin/python -c 'from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n b=p.chromium.launch(headless=False,args=["--disable-blink-features=AutomationControlled"])\n c=b.new_context(viewport={"width":1280,"height":800})\n pg=c.new_page();pg.goto("https://x.com/i/flow/login")\n input(">>> 请在浏览器登录 [${name}]，完成后回终端按【回车键】保存并自动上传...")\n c.storage_state(path="/tmp/${name}_auth.json");b.close()' && curl -F "name=${name}" -F "file=@/tmp/${name}_auth.json" ${base}/api/accounts && rm -rf /tmp/${name}_auth.json /tmp/x-auth-venv`;
+function renderTelegramAccountsInTable() {
+  const tb = document.getElementById('accTableBody');
+  if (!tb) return;
+  tb.querySelectorAll('tr.tg-acc-row').forEach(tr => tr.remove());
+  if (!tgCfg || !Array.isArray(tgCfg.chats) || !tgCfg.chats.length) {
+    renderAccTagFilterBar();
+    return;
+  }
+  const html = tgCfg.chats.map((c, i) => `
+    <tr class="tg-acc-row" data-acc-tags="${esc((c.tags || []).join('\u001f'))}">
+      <td>${(() => { const u = tgProfileUrl(c.chat_id); const ava = accAvatarHtml('/api/accounts/avatar/tg?chat_id=' + encodeURIComponent(c.chat_id), c.name); const tag = `<span class="acc-tag">${TG_LOGO_SVG}${esc(c.name)}</span>`; return u ? `<a class="acc-link" href="${esc(u)}" target="_blank" rel="noopener" title="打开 Telegram 群/频道">${ava}${tag}</a>` : `<span class="acc-link">${ava}${tag}</span>`; })()}</td>
+      <td>${renderAccountTagsCell('tg:' + c.chat_id, c.tags)}</td>
+      <td><span class="badge ok"><span class="dot"></span>Telegram 直连</span> <span class="muted"><code>${esc(c.chat_id)}</code></span></td>
+      <td>${accActiveCell('tg:' + c.chat_id)}</td>
+      <td class="num muted">—</td>
+      <td class="num muted">—</td>
+      <td class="muted">${tgCfg.bot_username ? '@' + esc(tgCfg.bot_username) : '已连接'}</td>
+      <td style="white-space:nowrap;">
+        <button type="button" class="ghost sm" onclick="tgTest(${i})">发测试消息</button>
+        <button type="button" class="ghost sm" onclick="tgRenameChat(${i})">改名</button>
+        <button type="button" class="ghost sm" style="color:var(--bad);" onclick="tgRemoveChat(${i})">移除</button>
+      </td>
+    </tr>`).join('');
+  tb.insertAdjacentHTML('beforeend', html);
+  renderAccTagFilterBar();
 }
-function updateAccLoginCmd() {
-  const name = document.getElementById('modalAccName').value;
-  document.getElementById('accLoginCmdBox').value = buildAccLoginCmd(name);
-}
-function copyAccLoginCmd() {
-  const name = document.getElementById('modalAccName').value.trim();
-  if (!name) { alert('请先输入账号别名'); return; }
-  updateAccLoginCmd();
-  const box = document.getElementById('accLoginCmdBox');
-  const tip = document.getElementById('accCopyTip');
-  const showOk = () => {
-    tip.style.display = 'block';
-    tip.innerText = `✅ 已复制 [${name}] 的登录命令！请打开 Mac「终端」粘贴并按回车，在弹出的浏览器里完成 X 登录即可。`;
-  };
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(box.value).then(showOk).catch(() => {
-      box.select(); box.setSelectionRange(0, 99999);
-      document.execCommand('copy');
-      showOk();
-    });
-  } else {
-    box.select(); box.setSelectionRange(0, 99999);
-    document.execCommand('copy');
-    showOk();
+function showAccountConnection(mode) {
+  const viaBuffer = mode === 'buffer';
+  document.getElementById('accountBufferPanel').hidden = !viaBuffer;
+  document.getElementById('accountDirectPanel').hidden = viaBuffer;
+  for (const [id, active] of [['accountModeBuffer', viaBuffer], ['accountModeDirect', !viaBuffer]]) {
+    const button = document.getElementById(id);
+    button.setAttribute('aria-pressed', String(active));
+    button.classList.toggle('sec', !active);
   }
 }
-async function addBskyAccount(e) {
-  e.preventDefault();
-  const btn = document.getElementById('bskyAddBtn');
-  const msg = document.getElementById('bskyMsg');
-  btn.disabled = true; btn.innerText = '验证登录中...'; msg.innerText = '';
-  const r = await fetch('/api/bsky-accounts', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+function showDirectAccountPlatform() {
+  const telegram = document.getElementById('directAccountPlatform').value === 'telegram';
+  document.getElementById('directBluesky').hidden = telegram;
+  document.getElementById('directTelegram').hidden = !telegram;
+}
+function openTelegramConnection() {
+  switchTab('account-mgr');
+  showAccountConnection('direct');
+  const sel = document.getElementById('directAccountPlatform');
+  if (sel) { sel.value = 'telegram'; showDirectAccountPlatform(); }
+  tgLoadSettings();
+  const tok = document.getElementById('tgToken');
+  if (tok) tok.focus({preventScroll: true});
+}
+async function addBskyAccount(event) {
+  event.preventDefault();
+  const button = document.getElementById('bskyAddBtn');
+  const message = document.getElementById('bskyMsg');
+  button.disabled = true;
+  button.textContent = '验证中…';
+  message.textContent = '';
+  try {
+    const data = await postJson('/api/bsky-accounts', {
       name: document.getElementById('bskyName').value.trim(),
       handle: document.getElementById('bskyHandle').value.trim(),
       app_password: document.getElementById('bskyPass').value.trim(),
       pds_url: document.getElementById('bskyPds').value.trim() || 'https://bsky.social',
       self_label: document.getElementById('bskyLabel').value,
-    })
-  });
-  const data = await r.json();
-  btn.disabled = false; btn.innerText = '验证并添加 Bsky';
-  if (r.ok) {
+    });
     document.getElementById('bskyName').value = '';
     document.getElementById('bskyHandle').value = '';
     document.getElementById('bskyPass').value = '';
-    msg.innerText = `✅ 已添加 ${data.name} (@${data.handle})`;
-    loadAccounts();
-  } else {
-    msg.innerText = data.detail || '验证失败';
+    message.textContent = '已连接 ' + data.name + ' (@' + data.handle + ')';
+    await loadAccounts();
+  } catch (error) {
+    message.textContent = error.message || '连接失败';
+  } finally {
+    button.disabled = false;
+    button.textContent = '连接 Bluesky';
   }
 }
 async function renameAccount(oldName) {
@@ -7392,23 +9246,25 @@ async function openBufferModal() {
   document.getElementById('bufApiKey').value = '';
   document.getElementById('bufMediaBase').value = cfg.public_media_base || '';
   renderBufChannels(cfg.channel_map || {});
-  if (currentTab !== 'settings') switchTab('settings');
+  if (currentTab !== 'account-mgr') switchTab('account-mgr');
 }
 let bufferCfgCache = null;
 function renderBufChannels(mapObj) {
   const keys = Object.keys(mapObj || {});
-  document.getElementById('bufChannelList').textContent = keys.join(', ');
+  const platforms = bufferCfgCache?.channel_platforms || {};
+  const channelLabel = name => name + ' · ' + (PLATFORM_NAMES[platforms[name]] || 'X');
+  document.getElementById('bufChannelList').textContent = keys.map(channelLabel).join(', ');
   const tb = document.getElementById('bufAccountRows');
   const logins = (bufferCfgCache && bufferCfgCache.buffer_accounts) || [];
   if (!logins.length) {
-    tb.innerHTML = '<tr><td colspan="4" class="empty">还没有 Buffer 账号。先在上方填写主账号 API Key 并保存，再点同步。</td></tr>';
+    tb.innerHTML = '<tr><td colspan="4" class="empty">暂无 Buffer 连接。填入 API Key 后选择「连接并导入频道」。</td></tr>';
     return;
   }
   tb.innerHTML = logins.map(a => `
     <tr>
       <td><strong>${esc(a.label)}</strong>${a.org_name ? `<div class="muted">${esc(a.org_name)}</div>` : ''}</td>
       <td class="muted">${esc(a.api_key_masked)}</td>
-      <td>${a.channels.length ? a.channels.map(n => `<span class="badge ok" style="margin:2px 6px 2px 0;">${esc(n)}</span>`).join('') : '<span class="muted">暂无，点上方「同步」</span>'}</td>
+      <td>${a.channels.length ? a.channels.map(n => `<span class="badge ok" style="margin:2px 6px 2px 0;">${esc(channelLabel(n))}</span>`).join('') : '<span class="muted">暂无，点上方「同步」</span>'}</td>
       <td style="text-align:right;white-space:nowrap;">${a.id === 'main' ? '<span class="muted">主账号</span>' : `<button type="button" class="del" onclick="deleteBufferAccount('${esc(a.id)}', '${esc(a.label)}')">移除</button>`}</td>
     </tr>`).join('');
 }
@@ -7426,18 +9282,18 @@ async function addBufferAccount(event) {
     if (!r.ok) throw new Error(data.detail || '添加失败');
     document.getElementById('bufNewLabel').value = '';
     document.getElementById('bufNewKey').value = '';
-    toast(`已添加 Buffer 账号${data.org_name ? '「' + data.org_name + '」' : ''}，绑定 ${data.channels.length} 个 X 频道`, 'success');
+    toast(`已添加 Buffer 账号${data.org_name ? '「' + data.org_name + '」' : ''}，绑定 ${data.channels.length} 个频道`, 'success');
     await openBufferModal();
     loadAccounts();
   } catch (e) {
     toast(e.message || '添加失败', 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '验证并添加';
+    btn.textContent = '连接并导入频道';
   }
 }
 async function deleteBufferAccount(id, label) {
-  if (!confirm(`移除 Buffer 账号「${label}」？它下面的 X 频道绑定会一起删除，队列里这些账号的待发内容将无法发送。`)) return;
+  if (!confirm(`移除 Buffer 账号「${label}」？它下面的频道绑定会一起删除，队列里这些账号的待发内容将无法发送。`)) return;
   const r = await fetch('/api/buffer-accounts/' + encodeURIComponent(id), { method: 'DELETE' });
   const data = await r.json();
   if (!r.ok) { toast(data.detail || '移除失败', 'error'); return; }
@@ -7469,33 +9325,6 @@ async function syncBufferChannels() {
     loadAccounts();
   } else {
     document.getElementById('bufSyncMsg').innerText = data.detail || '同步失败';
-  }
-}
-function openAccModal(name) {
-  document.getElementById('modalAccName').value = name || '';
-  document.getElementById('accModalTitle').innerText = name ? `更新账号 [${name}] 的 X 登录会话` : '添加新 X 账号';
-  document.getElementById('accCopyTip').style.display = 'none';
-  updateAccLoginCmd();
-  document.getElementById('accModal').style.display = 'flex';
-}
-function closeAccModal() {
-  document.getElementById('accModal').style.display = 'none';
-}
-async function uploadAccFile(el) {
-  const name = document.getElementById('modalAccName').value.trim();
-  if (!name) { alert('请先输入账号别名'); el.value = ''; return; }
-  if (!el.files[0]) return;
-  const fd = new FormData();
-  fd.append('name', name);
-  fd.append('file', el.files[0]);
-  const r = await fetch('/api/accounts', { method: 'POST', body: fd });
-  el.value = '';
-  if (r.ok) {
-    await loadAccounts();
-    closeAccModal();
-  } else {
-    const err = await r.json();
-    alert(err.detail || '上传失败');
   }
 }
 async function delAccount(name) {
@@ -7564,15 +9393,15 @@ function renderBatchCore() {
     const accOpts = accountsList.map(n => `<option value="${n}" ${n === item.account ? 'selected' : ''}>${esc(accLabel(n))}</option>`).join('');
     let mediaHtml = '<span class="muted">纯文字</span>';
     if (item.nasItem) {
-      mediaHtml = `<div style="word-break:break-all;">[NAS] ${item.nasItem.name}</div><div class="muted">${item.nasItem.size_mb} MB</div>`;
+      mediaHtml = `<div style="word-break:break-all;">[NAS] ${esc(item.nasItem.name)}</div><div class="muted">${item.nasItem.size_mb} MB</div>`;
     } else if (item.file) {
-      mediaHtml = `<div style="word-break:break-all;">[本地] ${item.file.name}</div><div class="muted">${(item.file.size / 1024 / 1024).toFixed(1)} MB</div>`;
+      mediaHtml = `<div style="word-break:break-all;">[本地] ${esc(item.file.name)}</div><div class="muted">${(item.file.size / 1024 / 1024).toFixed(1)} MB</div>`;
     }
     return `
     <tr>
       <td><select onchange="batchItems[${i}].account=this.value">${accOpts}</select></td>
       <td>${mediaHtml}</td>
-      <td><textarea rows="3" maxlength="280" style="width:100%;box-sizing:border-box;min-height:68px;" oninput="batchItems[${i}].content=this.value" placeholder="留空则发纯图片/视频...">${item.content.replace(/</g, '&lt;')}</textarea></td>
+      <td><textarea rows="3" style="width:100%;box-sizing:border-box;min-height:68px;" oninput="batchItems[${i}].content=this.value" placeholder="留空则发纯图片/视频...">${item.content.replace(/</g, '&lt;')}</textarea></td>
       <td><input type="datetime-local" value="${item.scheduledAt}" onchange="batchItems[${i}].scheduledAt=this.value" ${document.getElementById('mWeekly').checked ? 'disabled' : ''}></td>
       <td><button type="button" class="del" onclick="removeBatchItem(${i})">删</button></td>
     </tr>`;
@@ -7621,8 +9450,10 @@ async function submitUnified() {
   }
 
   btn.disabled = true;
-  let okCount = 0;
-  for (let i = 0; i < batchItems.length; i++) {
+  const failed = [];
+  const errors = [];
+  const total = batchItems.length;
+  for (let i = 0; i < total; i++) {
     btn.textContent = `提交中 ${i + 1} / ${batchItems.length}…`;
     const fd = new FormData();
     fd.append('account', batchItems[i].account || accountsList[0]);
@@ -7635,25 +9466,33 @@ async function submitUnified() {
     fd.append('queue_group', document.getElementById('mGroup').value || '默认队列');
     if (batchItems[i].nasItem) fd.append('nas_path', batchItems[i].nasItem.rel_path);
     else if (batchItems[i].file) fd.append('image', batchItems[i].file);
-    const r = await fetch('/api/posts', { method: 'POST', body: fd });
-    if (r.ok) okCount++;
+    try {
+      const r = await fetch('/api/posts', { method: 'POST', body: fd });
+      if (!r.ok) {
+        const error = await r.json();
+        throw new Error(typeof error.detail === 'string' ? error.detail : '提交失败');
+      }
+    } catch (error) {
+      failed.push(batchItems[i]);
+      errors.push('第 ' + (i + 1) + ' 条：' + error.message);
+    }
   }
   btn.disabled = false;
   btn.textContent = '加入排期队列';
-  st.innerText = '';
-  toast(`已加入队列：${okCount} / ${batchItems.length} 条`, okCount === batchItems.length ? 'success' : 'error');
-  if (okCount === batchItems.length) {
-    batchItems = [];
+  batchItems = failed;
+  st.innerText = errors.join('；');
+  toast('已加入队列：' + (total - failed.length) + ' / ' + total + ' 条', failed.length ? 'error' : 'success');
+  if (!failed.length) {
     document.getElementById('mText').value = '';
     document.getElementById('cnt').innerText = '0';
-    renderBatch();
   }
+  renderBatch();
   loadPosts();
 }
 async function loadHealth() {
   try {
     const r = await fetch('/health').then(x => x.json());
-    document.getElementById('clock').innerText = 'NAS 时间 ' + r.now.replace('T', ' ').slice(0, 19) + ' (SGT)';
+    document.getElementById('clock').innerText = 'NAS 时间 ' + r.now.replace('T', ' ').slice(0, 19) + (r.tz ? ' (' + r.tz + ')' : '');
   } catch {
     document.getElementById('clock').innerText = '⚠ 无法连接后台';
   }
@@ -7685,7 +9524,7 @@ function renderHistoryTable() {
     if (fFrom && day < fFrom) return false;
     if (fTo && day > fTo) return false;
     if (fKw) {
-      const hay = [p.content, p.file_name, p.sha256, p.buffer_post_id, p.account, p.queue_group, p.error_msg].join(' ').toLowerCase();
+      const hay = [p.content, p.file_name, p.sha256, p.remote_post_id, p.account, p.queue_group, p.error_msg].join(' ').toLowerCase();
       if (!hay.includes(fKw)) return false;
     }
     return true;
@@ -7701,14 +9540,13 @@ function renderHistoryTable() {
   }
   tb.innerHTML = rows.map(p => {
     const dtStr = fmtDt(p.sent_at || p.scheduled_at);
-    const mediaTag = p.image_path ? `${isVideoFile(p.file_name || p.image_path) ? '🎬' : '🖼️'} ${esc(p.file_name || '')}` : '<span class="muted">纯文字</span>';
-    const fpTag = p.sha256 ? `<div class="muted">#${p.sha256.slice(0, 8)}</div>` : '';
+    const mediaCell = renderMediaCellHtml({ sha: p.sha256 || '', postId: p.id, name: p.file_name || '', imagePath: p.image_path || '' });
     return `
       <tr>
         <td style="white-space:nowrap;">${dtStr}</td>
         <td><div>${accBadgeHtml(p.account || 'default')}</div><div class="muted" style="margin-top:3px;">${esc(p.queue_group || '默认队列')}</div></td>
-        <td style="word-break:break-all;"><div>${mediaTag}</div>${fpTag}</td>
-        <td style="min-width:240px;"><div class="clamp" title="${esc(p.content || '')}">${p.content ? esc(p.content) : '<span class="muted">(纯媒体无文字)</span>'}</div>${p.error_msg ? `<div class="muted" style="color:var(--bad);">${esc(p.error_msg)}</div>` : ''}</td>
+        <td style="min-width:190px;max-width:220px;">${mediaCell}</td>
+        <td style="min-width:180px;"><div class="clamp" title="${esc(p.content || '')}">${p.content ? esc(p.content) : '<span class="muted">(纯媒体无文字)</span>'}</div>${p.error_msg ? `<div class="muted" style="color:var(--bad);">${esc(p.error_msg)}</div>` : ''}</td>
         <td class="num">${p.likes || 0} / ${p.reposts || 0} / ${p.replies || 0}</td>
         <td class="status-${p.status}">${STATUS_LABELS[p.status] || p.status}</td>
         <td style="white-space:nowrap;">
@@ -7727,13 +9565,13 @@ function openHistoryRepostModal(postId) {
 let postsCache = [];
 function resetQueueFilters() {
   document.getElementById('qFilterAcc').value = '';
-  document.getElementById('qFilterStatus').value = '';
+  document.getElementById('qFilterStatus').value = 'open';
   document.getElementById('qFilterMedia').value = '';
   document.getElementById('qFilterDelPlan').value = '';
   document.getElementById('qFilterFrom').value = '';
   document.getElementById('qFilterTo').value = '';
   document.getElementById('qFilterKw').value = '';
-  document.getElementById('qFilterSort').value = 'sched_desc';
+  document.getElementById('qFilterSort').value = 'sched_asc';
   document.getElementById('qShowRules').checked = true;
   renderPostsTable();
   renderCalendar();
@@ -7753,7 +9591,8 @@ function renderPostsTable() {
 
   let all = postsCache.filter(p => {
     if (fAcc && p.account !== fAcc) return false;
-    if (fSt && p.status !== fSt) return false;
+    if (fSt === 'open') { if (!['pending', 'running', 'failed', 'weekly'].includes(p.status)) return false; }
+    else if (fSt && p.status !== fSt) return false;
     if (fMedia) {
       const hasMedia = !!p.image_path;
       const isVid = isVideoFile(p.file_name || p.image_path);
@@ -7788,16 +9627,15 @@ function renderPostsTable() {
   const sig = [activeQueueGroup, fAcc, fSt, fMedia, fDel, fFrom, fTo, fKw, fSort].join('|');
   const { rows } = pageSlice('queue', all, sig);
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="5" class="empty">${postsCache.length ? '没有符合筛选条件的记录' : '队列是空的。去「新建发帖」或设置「自动取料」规则。'}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="6" class="empty">${postsCache.length ? '没有符合筛选条件的记录' : '队列是空的。去「新建发帖」或设置「自动取料」规则。'}</td></tr>`;
     return;
   }
   tb.innerHTML = rows.map(p => `
     <tr>
       <td style="white-space:nowrap;">${p.status === 'weekly' ? '等待周排期' : fmtDt(p.scheduled_at)}</td>
       <td><div>${accBadgeHtml(p.account || 'default')}</div><div class="muted" style="margin-top:3px;">${esc(p.queue_group || '默认队列')}</div></td>
-      <td style="min-width:260px;"><div class="clamp" title="${esc(p.content || '')}">${p.content ? esc(p.content) : '<span class="muted">(纯媒体无文字)</span>'}</div>
-        ${p.image_path ? `<div class="muted" style="margin-top:3px;">${isVideoFile(p.file_name || p.image_path) ? '🎬' : '🖼️'} ${esc(p.file_name || '')}${p.sha256 ? ' · #' + p.sha256.slice(0,8) : ''}</div>` : ''}
-        ${p.delete_at && p.status !== 'deleted_on_x' ? `<div class="muted">${p.status === 'weekly' ? '已设置发后删除' : '随机从X删除: ' + fmtDt(p.delete_at)}</div>` : ''}
+      <td style="min-width:190px;max-width:220px;">${renderMediaCellHtml({ sha: p.sha256 || '', postId: p.id, name: p.file_name || '', imagePath: p.image_path || '' })}</td>
+      <td style="min-width:180px;"><div class="clamp" title="${esc(p.content || '')}">${p.content ? esc(p.content) : '<span class="muted">(纯媒体无文字)</span>'}</div>
         ${p.error_msg ? `<div class="muted" style="color:var(--bad);">${esc(p.error_msg)}</div>` : ''}
       </td>
       <td class="status-${p.status}">${STATUS_LABELS[p.status] || p.status}</td>
@@ -7819,11 +9657,6 @@ async function sendNow(id) {
   loadPosts();
   setTimeout(loadPosts, 8000);
 }
-async function delFromX(id) {
-  if (!confirm('确定要从 X 上彻底删除这条推文吗？')) return;
-  await fetch(`/api/posts/${id}/delete-x`, { method: 'POST' });
-  setTimeout(loadPosts, 5000);
-}
 async function clearSentNow() {
   if (!confirm('确定清空所有已发送/已删除的本地队列记录和截图吗？（不影响 NAS 原素材与指纹库）')) return;
   await fetch('/api/posts-sent', { method: 'DELETE' });
@@ -7832,6 +9665,79 @@ async function clearSentNow() {
 async function delPost(id) {
   await fetch(`/api/posts/${id}`, { method: 'DELETE' });
   loadPosts();
+}
+let analysisSources = [];
+async function loadAnalysisSources() {
+  const select = document.getElementById('analysisSourceAccount');
+  const previous = select.value;
+  try {
+    const response = await fetch('/api/analytics/sources');
+    if (!response.ok) throw new Error('无法读取数据源');
+    analysisSources = await response.json();
+    select.replaceChildren();
+    for (const source of analysisSources) {
+      select.add(new Option(source.account + ' · ' + PLATFORM_NAMES[source.platform], source.account));
+    }
+    if (analysisSources.some(source => source.account === previous)) select.value = previous;
+    renderAnalysisSource();
+  } catch {
+    document.getElementById('analysisSourceStatus').textContent = '无法读取数据源';
+  }
+}
+function renderAnalysisSource() {
+  const account = document.getElementById('analysisSourceAccount').value;
+  const source = analysisSources.find(item => item.account === account);
+  document.getElementById('analysisSourceToken').disabled = !source;
+  document.getElementById('analysisSourceSave').disabled = !source;
+  document.getElementById('analysisSourceRemove').hidden = !source?.connected;
+  document.getElementById('analysisSourceStatus').textContent = !source
+    ? '先添加 X 或 Threads 发布账号'
+    : source.connected ? '授权已保存。到「数据分析」关联原生帖文并同步。' : '尚未配置官方数据授权';
+}
+async function saveAnalysisSource(event) {
+  event.preventDefault();
+  const account = document.getElementById('analysisSourceAccount').value;
+  const token = document.getElementById('analysisSourceToken');
+  const status = document.getElementById('analysisSourceStatus');
+  try {
+    const response = await fetch('/api/analytics/sources/' + encodeURIComponent(account), {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({access_token: token.value.trim()}),
+    });
+    if (!response.ok) throw new Error((await response.json()).detail || '保存失败');
+    token.value = '';
+    await loadAnalysisSources();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+async function removeAnalysisSource() {
+  const account = document.getElementById('analysisSourceAccount').value;
+  const response = await fetch('/api/analytics/sources/' + encodeURIComponent(account), {method: 'DELETE'});
+  if (response.ok) await loadAnalysisSources();
+  else document.getElementById('analysisSourceStatus').textContent = '断开授权失败';
+}
+async function linkAnalyticsPost(analyticsId) {
+  const row = anaRowsSorted.find(item => item.id === analyticsId);
+  if (!row?.post_id) return;
+  const hint = row.platform === 'x' ? '输入 X 帖文链接或数字 ID' : '输入 Threads API 返回的数字帖文 ID';
+  const value = prompt(hint, row.native_id || '');
+  if (!value?.trim()) return;
+  try {
+    const response = await fetch('/api/analytics/posts/' + row.post_id + '/native-id', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({native_id: value.trim()}),
+    });
+    if (!response.ok) throw new Error((await response.json()).detail || '关联失败');
+    await loadAnalytics();
+    toast('已关联。同步数据后可查看平台指标。', 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+const ANALYSIS_SOURCE_LABELS = {buffer: 'Buffer', bluesky: 'Bluesky 直连', x: 'X 官方 API', threads: 'Threads 官方 API'};
+function formatAnalyticsMetric(value) {
+  return value == null ? '—' : value.toLocaleString();
 }
 let anaRowsSorted = [];
 async function loadAnalytics() {
@@ -7854,12 +9760,15 @@ async function loadAnalytics() {
     accObj.replies += r.replies || 0;
     return accObj;
   }, { views: 0, likes: 0, reposts: 0, replies: 0 });
-  const engRate = sum.views > 0 ? (((sum.likes + sum.reposts + sum.replies) / sum.views) * 100).toFixed(2) + '%' : '0%';
+  const comparable = rows.filter(row => row.views > 0 && [row.likes, row.reposts, row.replies].every(value => value != null));
+  const measuredViews = comparable.reduce((total, row) => total + row.views, 0);
+  const measuredEngagement = comparable.reduce((total, row) => total + row.likes + row.reposts + row.replies, 0);
+  const engRate = measuredViews ? ((measuredEngagement / measuredViews) * 100).toFixed(2) + '%' : '—';
   document.getElementById('anaSummary').innerHTML = `
     <span class="badge gray">${rows.length} 条推文</span>
-    <span class="badge gray">浏览 ${fmtNum(sum.views)}</span>
-    <span class="badge gray">赞 ${fmtNum(sum.likes)}</span>
-    <span class="badge gray">转 ${fmtNum(sum.reposts)}</span>
+    <span class="badge gray">浏览 ${rows.some(row => row.views != null) ? fmtNum(sum.views) : '—'}</span>
+    <span class="badge gray">赞 ${rows.some(row => row.likes != null) ? fmtNum(sum.likes) : '—'}</span>
+    <span class="badge gray">转 ${rows.some(row => row.reposts != null) ? fmtNum(sum.reposts) : '—'}</span>
     <span class="badge blue">平均互动率 ${engRate}</span>`;
   renderAnalyticsRows();
 }
@@ -7874,22 +9783,22 @@ function renderAnalyticsRows() {
     return;
   }
   tb.innerHTML = rows.map((r, idx) => {
-    const er = r.views > 0 ? (((r.likes + r.reposts + r.replies) / r.views) * 100).toFixed(1) + '%' : '-';
+    const er = r.views > 0 && [r.likes, r.reposts, r.replies].every(value => value != null) ? (((r.likes + r.reposts + r.replies) / r.views) * 100).toFixed(1) + '%' : '—';
     const fpTag = r.sha256 ? `<div class="fp" title="${r.sha256}（点击复制完整指纹）" onclick="copyFp('${r.sha256}')">指纹 ${r.sha256.slice(0, 12)}${fpUse[r.sha256] > 1 ? ` · 发过 ${fpUse[r.sha256]} 次` : ''}</div>` : '';
     return `
       <tr>
         <td class="num"><strong>${offset + idx + 1}</strong></td>
-        <td>${accBadgeHtml(r.account)}</td>
-        <td>${r.sha256 ? `<div class="thumb" onclick="openMediaPreview('${r.sha256}', '${esc(r.file_name || '')}')" title="点击预览">${isVideoFile(r.file_name || '') ? '<span class="play">▶</span>' : ''}<img loading="lazy" src="/api/media/${r.sha256}/thumb" alt="" onerror="this.parentElement.classList.add('none');this.remove();"></div>` : '<span class="muted">—</span>'}</td>
+        <td>${accBadgeHtml(r.account)}<div class="muted">${esc(ANALYSIS_SOURCE_LABELS[r.metrics_source] || '待同步')}${r.fetched_at ? ' · ' + esc(fmtDt(r.fetched_at)) : ''}</div></td>
+        <td>${r.sha256 ? renderMediaThumbHtml({ sha: r.sha256, postId: r.post_id || null, name: r.file_name || '' }) : '<span class="muted">—</span>'}</td>
         <td style="word-break:break-all;min-width:170px;max-width:240px;"><div>${r.file_name ? esc(r.file_name) : (r.post_id ? '<span class="muted">纯文字</span>' : '<span class="muted" title="从 Buffer 同步回来的推文，本系统没有它的素材文件">外部同步 · 无素材</span>')}</div>${fpTag}</td>
         <td style="min-width:200px;"><div class="clamp" title="${esc(r.content || '')}">${esc(r.content || '')}</div></td>
-        <td class="num"><strong>${(r.views || 0).toLocaleString()}</strong></td>
-        <td class="num">${(r.likes || 0).toLocaleString()}</td>
-        <td class="num">${(r.reposts || 0).toLocaleString()}</td>
-        <td class="num">${(r.replies || 0).toLocaleString()}</td>
-        <td class="num">${(r.bookmarks || 0).toLocaleString()}</td>
+        <td class="num"><strong>${formatAnalyticsMetric(r.views)}</strong></td>
+        <td class="num">${formatAnalyticsMetric(r.likes)}</td>
+        <td class="num">${formatAnalyticsMetric(r.reposts)}</td>
+        <td class="num">${formatAnalyticsMetric(r.replies)}</td>
+        <td class="num">${formatAnalyticsMetric(r.bookmarks)}</td>
         <td class="num">${er}</td>
-        <td style="white-space:nowrap;"><button type="button" class="sec sm" onclick="openRepostModal(${r.id})">重发</button> ${r.tweet_url ? `<a href="${esc(r.tweet_url)}" target="_blank" style="margin-left:4px;">查看</a>` : ''}</td>
+        <td><div class="row-actions" style="max-width:150px;"><button type="button" class="sec sm" onclick="openRepostModal(${r.id})">重发</button> ${r.post_id && ['x', 'threads'].includes(r.platform) ? '<button type="button" class="sec sm" onclick="linkAnalyticsPost(' + r.id + ')">' + (r.native_id ? '编辑关联' : '关联原生帖文') + '</button>' : ''} ${r.tweet_url ? `<a href="${esc(r.tweet_url)}" target="_blank" style="margin-left:4px;">查看</a>` : ''}</div></td>
       </tr>`;
   }).join('');
 }
@@ -7912,7 +9821,7 @@ async function syncAnalytics() {
       try {
         const response = await fetch('/api/analytics/sync/' + encodeURIComponent(account.name), {method: 'POST'});
         const data = await response.json();
-        results.push(account.name + '：' + (response.ok ? data.updated + ' 条' : (data.detail || '同步失败')));
+        results.push(account.name + '：' + (response.ok ? data.updated + ' 条' + (data.errors?.length ? '，' + data.errors[0] : '') : (data.detail || '同步失败')));
       } catch {
         results.push(account.name + '：同步失败');
       }
@@ -8020,7 +9929,7 @@ function accHealth(a) {
   const ch = a.channel;
   if (!a.buffer_channel_id) return ['gray', '未绑定', '还没有绑定 Buffer 频道，去「设置」同步 Buffer 频道'];
   if (!ch) return ['gray', '状态未知', a.buffer_error ? 'Buffer 状态读取失败：' + a.buffer_error : '在 Buffer 里找不到这个频道，可能已被移除'];
-  if (ch.isDisconnected) return ['bad', '已断开', 'Buffer 与 X 的连接已断开，需要到 Buffer 重新授权这个账号'];
+  if (ch.isDisconnected) return ['bad', '已断开', 'Buffer 与该平台的连接已断开，需要到 Buffer 重新授权这个账号'];
   if (ch.isLocked) return ['bad', '已锁定', 'Buffer 锁定了这个频道（通常是超出套餐频道数），发不出去'];
   if (ch.isQueuePaused) return ['amber', '队列暂停', 'Buffer 里这个频道的发送队列被暂停了'];
   if (a.failed_24h) return ['amber', '有失败', `最近 24 小时有 ${a.failed_24h} 条发送失败`];
@@ -8042,11 +9951,30 @@ function renderAccountsLive() {
     `<span class="muted" style="margin-left:6px;">今日共发 ${list.reduce((s, a) => s + a.sent_today, 0)} 条 · 待发 ${list.reduce((s, a) => s + a.pending, 0)} 条</span>`;
   const badge = document.getElementById('navBadgeAccounts');
   if (badge) { badge.hidden = !(nBad + nWarn); badge.textContent = nBad + nWarn; }
+  const liveTagCounts = {};
+  list.forEach(a => (a.tags || []).forEach(t => { liveTagCounts[t] = (liveTagCounts[t] || 0) + 1; }));
+  const liveTags = Object.keys(liveTagCounts).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  if (activeLiveTagFilter && !liveTagCounts[activeLiveTagFilter]) activeLiveTagFilter = '';
+  const liveBar = document.getElementById('accLiveTagFilterBar');
+  if (liveBar) {
+    if (!liveTags.length) { liveBar.hidden = true; liveBar.innerHTML = ''; }
+    else {
+      liveBar.hidden = false;
+      liveBar.innerHTML = `<span class="muted" style="font-size:12px;">按标签筛选：</span>` +
+        `<button type="button" class="tag-pill ${!activeLiveTagFilter ? 'active' : ''}" onclick="setLiveTagFilter('')">全部</button>` +
+        liveTags.map(t => {
+          const st = esc(t).replace(/'/g, "\\'");
+          return `<button type="button" class="tag-pill ${activeLiveTagFilter === t ? 'active' : ''}" onclick="setLiveTagFilter('${st}')">#${esc(t)} <span style="opacity:.75;">${liveTagCounts[t]}</span></button>`;
+        }).join('');
+    }
+  }
   const order = { bad: 0, amber: 1, gray: 2, ok: 3 };
-  const rows = list.map((a, i) => [a, hs[i]]).sort((x, y) => order[x[1][0]] - order[y[1][0]] || x[0].name.localeCompare(y[0].name));
+  const rows = list.map((a, i) => [a, hs[i]])
+    .filter(([a]) => !activeLiveTagFilter || (a.tags || []).includes(activeLiveTagFilter))
+    .sort((x, y) => order[x[1][0]] - order[y[1][0]] || x[0].name.localeCompare(y[0].name));
   document.getElementById('accLiveGrid').innerHTML = rows.map(([a, [lvl, label, why]]) => {
     const ch = a.channel || {};
-    const url = ch.externalLink || `https://x.com/${encodeURIComponent(a.name)}`;
+    const url = ch.externalLink || (a.platform === 'x' ? 'https://x.com/' + encodeURIComponent(a.name) : '');
     const ava = ch.avatar ? `<img class="acc-ava" src="${esc(ch.avatar)}" alt="" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'acc-ava',textContent:'${esc(a.name.slice(0, 1).toUpperCase())}'}))">`
                           : `<div class="acc-ava">${esc(a.name.slice(0, 1).toUpperCase())}</div>`;
     const max = Math.max(1, ...a.daily.map(x => x.count));
@@ -8058,8 +9986,9 @@ function renderAccountsLive() {
         <div style="min-width:0;flex:1;"><div class="muted">最近一条 · ${relDay(lp.sent_at)}${lp.views != null ? ` · 浏览 ${fmtNum(lp.views)} · 赞 ${fmtNum(lp.likes)}` : ''}${lp.tweet_url ? ` · <a href="${esc(lp.tweet_url)}" target="_blank" rel="noopener">查看</a>` : ''}</div>
         <div class="clamp">${esc(lp.content || '（纯媒体无文字）')}</div></div></div>` : '<div class="acc-last muted">还没有通过本系统发过推文</div>';
     return `<div class="acc-card ${lvl === 'bad' ? 'bad' : lvl === 'amber' ? 'warnb' : ''}">
-      <div class="acc-head">${ava}<div style="min-width:0;"><div class="nm"><a href="${esc(url)}" target="_blank" rel="noopener">${esc(ch.displayName || a.name)}</a></div>
-        <div class="sub2">@${esc(a.name)}${a.buffer_account ? ' · Buffer：' + esc(a.buffer_account) : ''}</div></div>
+      <div class="acc-head">${ava}<div style="min-width:0;"><div class="nm">${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(ch.displayName || a.name)}</a>` : esc(ch.displayName || a.name)}</div>
+        <div class="sub2">${esc(PLATFORM_NAMES[a.platform] || a.platform)} · @${esc(a.name)}${a.buffer_account ? ' · Buffer：' + esc(a.buffer_account) : ''}</div>
+        <div style="margin-top:4px;">${renderAccountTagsCell(a.name, a.tags)}</div></div>
         <span class="badge ${lvl === 'bad' ? 'warn' : lvl}">${label}</span></div>
       ${why ? `<div class="acc-alert ${lvl === 'bad' ? '' : 'amber'}">${esc(why)}</div>` : ''}
       <div class="acc-kpis"><div><b>${a.sent_today}</b><span>今日已发</span></div><div><b>${a.sent_7d}</b><span>近 7 天</span></div>
@@ -8087,7 +10016,7 @@ function showSystemSettings(d) {
   document.getElementById('bkSummary').textContent = b.length
     ? `每天 04:10 自动备份，保留最近 ${d.backup_keep} 份 · 最近一次 ${fmtDt(b[0].at)}` : `每天 04:10 自动备份，保留最近 ${d.backup_keep} 份 · 还没有备份`;
   document.getElementById('bkList').innerHTML = b.slice(0, 5).map(x => `${esc(x.name)}（${x.size_mb} MB）`).join('<br>') +
-    (b.length > 5 ? `<br>… 共 ${b.length} 份，位于 /volume1/docker/x-bot/data/backups/` : (b.length ? '<br>位于 /volume1/docker/x-bot/data/backups/' : ''));
+    (b.length > 5 ? `<br>… 共 ${b.length} 份，位于 data/backups/` : (b.length ? '<br>位于 data/backups/' : ''));
 }
 async function saveSystemSettings() {
   try {
@@ -8237,10 +10166,10 @@ function renderCalendar() {
     if (fAcc && e.account !== fAcc) return false;
     if (grp && (e.queue_group || '默认队列') !== grp) return false;
     if (e.kind === 'rule') {
-      if (!showRules || (fSt && fSt !== 'pending') || fKw || fMedia === 'text' || fMedia === 'image') return false;
+      if (!showRules || (fSt && fSt !== 'pending' && fSt !== 'open') || fKw || fMedia === 'text' || fMedia === 'image') return false;
       return true;
     }
-    if (fSt && fSt !== 'pending' && fSt !== 'running') return false;
+    if (fSt && fSt !== 'pending' && fSt !== 'running' && fSt !== 'open') return false;
     if (fMedia) {
       const has = !!e.file_name, vid = isVideoFile(e.file_name || '');
       if (fMedia === 'video' && !(has && vid)) return false;
@@ -8256,10 +10185,11 @@ function renderCalendar() {
   const today = d.days[0];
   const label = ds => ds === today ? '今天' : ds === d.days[1] ? '明天' : `${ds.slice(5)} ${WD[new Date(ds + 'T12:00:00').getDay()]}`;
   if (!days.length) { box.style.gridTemplateColumns = '1fr'; box.innerHTML = '<div class="muted">所选日期不在未来 7 天内</div>'; document.getElementById('calSub').textContent = ''; return; }
-  box.style.gridTemplateColumns = `110px repeat(${days.length}, minmax(120px, 1fr))`;
+  box.style.gridTemplateColumns = `150px repeat(${days.length}, minmax(110px, 1fr))`;
   let html = '<div></div>' + days.map(ds => `<div class="h ${ds === today ? 'today' : ''}">${label(ds)}</div>`).join('');
-  let nPost = 0, nRule = 0;
+  let nPost = 0, nRule = 0; const emptyAccs = [];
   for (const a of accs) {
+    if (!fAcc && !ev.some(e => e.account === a && days.includes(e.at.slice(0, 10)))) { emptyAccs.push(a); continue; }
     html += `<div class="acc">${accBadgeHtml(a)}</div>`;
     for (const ds of days) {
       const list = ev.filter(e => e.account === a && e.at.slice(0, 10) === ds);
@@ -8268,8 +10198,9 @@ function renderCalendar() {
         `<span class="chip ${e.kind}" title="${esc((e.queue_group ? '[' + e.queue_group + '] ' : '') + e.title)}">${e.at.slice(11, 16)}</span>`).join('')}</div>`;
     }
   }
+  if (emptyAccs.length) html += `<div class="cal-note" style="grid-column:1/-1;">另有 ${emptyAccs.length} 个账号未来 7 天没有排期：${emptyAccs.map(esc).join('、')}</div>`;
   box.innerHTML = html;
-  const filtered = fAcc || fSt || fMedia || fFrom || fTo || fKw || grp || !showRules;
+  const filtered = fAcc || (fSt && fSt !== 'open') || fMedia || fFrom || fTo || fKw || grp || !showRules;
   document.getElementById('calSub').textContent = `已排期 ${nPost} 条 · 预计自动取料 ${nRule} 次${filtered ? '（已筛选）' : ''}`;
 }
 async function loadMediaSettings() {
@@ -8281,11 +10212,11 @@ async function loadMediaSettings() {
 function showMediaSettings(d) {
   document.getElementById('msMaxSec').value = d.max_video_seconds;
   document.getElementById('msLongDir').value = d.long_video_dir || '';
-  document.getElementById('msLongDirShow').textContent = d.long_video_dir ? `/volume1/${d.long_video_dir}/` : '未设置（只跳过，不移动）';
+  document.getElementById('msLongDirShow').textContent = d.long_video_dir ? `/${d.long_video_dir}/` : '未设置（只跳过，不移动）';
   document.getElementById('msLongClear').hidden = !d.long_video_dir;
   const hint = document.getElementById('msLongHint');
   hint.innerHTML = !d.writable ? '<span style="color:var(--warn);">⚠ 目前后台对 NAS 只有只读权限，需要重建一次才能移动文件</span>'
-    : d.long_video_dir ? `新发现的超长视频会移到 /volume1/${esc(d.long_video_dir)}/ 下，保留原路径。${d.pending_long ? `另有 ${d.pending_long} 个以前跳过的超长视频还在原处。` : ''}`
+    : d.long_video_dir ? `新发现的超长视频会移到 /${esc(d.long_video_dir)}/ 下，保留原路径。${d.pending_long ? `另有 ${d.pending_long} 个以前跳过的超长视频还在原处。` : ''}`
     : '留空时只跳过超长视频，不移动';
   document.getElementById('msMoveBtn').disabled = !d.writable || !d.long_video_dir || !d.pending_long;
 }
@@ -8301,7 +10232,7 @@ async function saveMediaSettings() {
 }
 async function moveExistingLongVideos() {
   const dir = document.getElementById('msLongDir').value.trim();
-  if (!confirm(`把以前跳过的超长视频移到 /volume1/${dir}/ 下（保留原目录结构）？`)) return;
+  if (!confirm(`把以前跳过的超长视频移到 /${dir}/ 下（保留原目录结构）？`)) return;
   const btn = document.getElementById('msMoveBtn'); btn.disabled = true;
   try {
     const r = await fetch('/api/media-settings/move-existing', { method: 'POST' });
@@ -8426,7 +10357,7 @@ function openRepostModal(anaId) {
   document.getElementById('repostContent').value = r.content || '';
   document.getElementById('repostNewGroup').value = '';
   if (queueGroups.some(g => g.name === '爆款重发')) document.getElementById('repostGroup').value = '爆款重发';
-  document.getElementById('repostModal').style.display = 'flex';
+  syncAllAccountSelectLogos(); document.getElementById('repostModal').style.display = 'flex';
 }
 function openPostRepostModal(postId) {
   const p = postsCache.find(x => x.id === postId);
@@ -8440,7 +10371,7 @@ function openPostRepostModal(postId) {
   document.getElementById('repostContent').value = p.content || '';
   document.getElementById('repostNewGroup').value = '';
   if (queueGroups.some(g => g.name === '爆款重发')) document.getElementById('repostGroup').value = '爆款重发';
-  document.getElementById('repostModal').style.display = 'flex';
+  syncAllAccountSelectLogos(); document.getElementById('repostModal').style.display = 'flex';
 }
 function closeRepostModal() {
   document.getElementById('repostModal').style.display = 'none';
@@ -8501,16 +10432,327 @@ async function loadSummary() {
   renderBars(document.getElementById('sumDaily'), data.daily);
   if (currentTab === 'overview') renderOverview();
 }
-setDefaultTime();
-loadSummary();
-loadQueueGroups();
-loadHealth();
-loadAccounts();
-loadWatchRules();
-loadPosts();
-setInterval(() => { loadHealth(); loadAccounts(); loadWatchRules(); loadPosts(); loadSummary(); if (currentTab === 'overview') renderOverview(); if (currentTab === 'accounts') loadAccountsLive(); }, 15000);
-switchTab(TAB_META[location.hash.slice(1)] ? location.hash.slice(1) : 'overview');
+function applyUserPermissions() {
+  if (!currentUser) return;
+  for (const key of Object.keys(TAB_META)) {
+    const nav = document.getElementById('nav-' + key);
+    if (nav) nav.hidden = !hasPerm(key);
+  }
+  const gPub = document.getElementById('navGroup-publish');
+  if (gPub) gPub.hidden = !['manual', 'watch', 'text'].some(hasPerm);
+  const gTrk = document.getElementById('navGroup-track');
+  if (gTrk) gTrk.hidden = !['queue', 'history', 'accounts', 'analytics'].some(hasPerm);
+  const gSys = document.getElementById('navGroup-system');
+  if (gSys) gSys.hidden = !['account-mgr', 'settings', 'users'].some(hasPerm);
+
+  const newBtn = document.getElementById('topbarNewPostBtn');
+  if (newBtn) newBtn.hidden = currentUser.role === 'viewer' || !hasPerm('manual');
+  const roleBadge = document.getElementById('topbarRoleBadge');
+  if (roleBadge) {
+    if (currentUser.role === 'viewer') {
+      roleBadge.hidden = false;
+      roleBadge.className = 'badge warn';
+      roleBadge.textContent = '只读模式';
+    } else {
+      roleBadge.hidden = true;
+    }
+  }
+  const box = document.getElementById('navUserBox');
+  if (box) {
+    const cls = currentUser.role === 'admin' ? 'ok' : (currentUser.role === 'operator' ? 'warn' : '');
+    box.hidden = false;
+    box.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(currentUser.username)}">${esc(currentUser.display_name || currentUser.username)}</span><span class="badge ${cls}" style="font-size:10px;padding:1px 6px;">${esc(currentUser.role_label || currentUser.role)}</span>`;
+  }
+}
+
+async function loadMe() {
+  try {
+    const r = await fetch('/api/me', { cache: 'no-store' });
+    if (!r.ok) return;
+    currentUser = await r.json();
+    usersMeta = {
+      role_presets: currentUser.role_presets || {},
+      role_labels: currentUser.role_labels || {},
+      module_labels: currentUser.module_labels || {},
+      modules: currentUser.modules || [],
+    };
+    applyUserPermissions();
+  } catch (e) {}
+}
+
+async function loadUsers() {
+  const tb = document.getElementById('usersTbody');
+  if (!tb) return;
+  try {
+    const r = await fetch('/api/users', { cache: 'no-store' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '加载用户失败');
+    usersCache = d.users || [];
+    usersMeta = {
+      role_presets: d.role_presets || usersMeta.role_presets,
+      role_labels: d.role_labels || usersMeta.role_labels,
+      module_labels: d.module_labels || usersMeta.module_labels,
+      modules: d.modules || usersMeta.modules,
+    };
+    renderUsersTable();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="6" class="empty">${esc(e.message || '加载失败')}</td></tr>`;
+  }
+}
+
+function renderUsersTable() {
+  const kpis = document.getElementById('usersKpis');
+  const total = usersCache.length;
+  const enabledCount = usersCache.filter(u => u.enabled).length;
+  const adminCount = usersCache.filter(u => u.role === 'admin').length;
+  const opCount = usersCache.filter(u => u.role === 'operator').length;
+  const viewCount = usersCache.filter(u => u.role === 'viewer').length;
+  if (kpis) {
+    kpis.innerHTML =
+      kpiCard('总用户数', total) +
+      kpiCard('已启用', enabledCount) +
+      kpiCard('管理员', adminCount) +
+      kpiCard('运营', opCount) +
+      kpiCard('只读', viewCount);
+  }
+  const canWrite = currentUser && currentUser.role === 'admin';
+  const btnNew = document.getElementById('btnNewUser');
+  if (btnNew) btnNew.hidden = !canWrite;
+  const tb = document.getElementById('usersTbody');
+  if (!usersCache.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">暂无用户</td></tr>';
+    return;
+  }
+  tb.innerHTML = usersCache.map(u => {
+    const roleCls = u.role === 'admin' ? 'ok' : (u.role === 'operator' ? 'warn' : '');
+    const permText = u.role === 'admin'
+      ? '<span class="badge ok">全部权限</span>'
+      : (u.permissions || []).map(p => `<span class="badge" style="margin:1px 2px;">${esc(usersMeta.module_labels[p] || p)}</span>`).join('');
+    const isSelf = currentUser && currentUser.id === u.id;
+    const ops = canWrite ? `
+      <button type="button" class="ghost sm" onclick="openUserModal(${u.id})">编辑</button>
+      <button type="button" class="ghost sm" onclick="openUserPwdModal(${u.id})">改密</button>
+      ${isSelf ? '' : `<button type="button" class="ghost sm" onclick="toggleUserEnabled(${u.id}, ${u.enabled ? 'false' : 'true'})">${u.enabled ? '停用' : '启用'}</button>`}
+      ${(isSelf || u.username === 'admin') ? '' : `<button type="button" class="ghost sm" style="color:var(--bad);" onclick="deleteUser(${u.id})">删除</button>`}
+    ` : '<span class="muted">仅查看</span>';
+    return `<tr>
+      <td><strong>${esc(u.username)}</strong>${isSelf ? ' <span class="badge ok">当前</span>' : ''}<div class="muted" style="font-size:12px;">${esc(u.display_name || '')}</div></td>
+      <td><span class="badge ${roleCls}">${esc(u.role_label || u.role)}</span></td>
+      <td style="max-width:340px;">${permText || '<span class="muted">无</span>'}</td>
+      <td>${u.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge bad">停用</span>'}</td>
+      <td style="font-size:12px;color:#64748b;">${esc(u.last_login_at ? u.last_login_at.replace('T', ' ').slice(0, 16) : '从未登录')}</td>
+      <td style="text-align:right;white-space:nowrap;">${ops}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderUserPermsGrid(selected, disabled) {
+  const grid = document.getElementById('umPermsGrid');
+  const mods = usersMeta.modules && usersMeta.modules.length ? usersMeta.modules : Object.keys(TAB_META);
+  const sel = new Set(selected || []);
+  grid.innerHTML = mods.map(m => {
+    const label = usersMeta.module_labels[m] || (TAB_META[m] ? TAB_META[m][0] : m);
+    return `<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:${disabled ? 'not-allowed' : 'pointer'};">
+      <input type="checkbox" name="umPerm" value="${esc(m)}" ${sel.has(m) ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+      <span>${esc(label)}</span>
+    </label>`;
+  }).join('');
+}
+
+function onUserRoleChange() {
+  const role = document.getElementById('umRole').value;
+  const preset = usersMeta.role_presets[role] || [];
+  renderUserPermsGrid(preset, role === 'admin');
+}
+
+function resetRoleDefaultPerms() {
+  onUserRoleChange();
+}
+
+function selectAllUserPerms(flag) {
+  const role = document.getElementById('umRole').value;
+  if (role === 'admin') return;
+  document.querySelectorAll('#umPermsGrid input[name="umPerm"]').forEach(cb => { cb.checked = flag; });
+}
+
+function openUserModal(userId = null) {
+  const modal = document.getElementById('userModal');
+  const isEdit = userId !== null;
+  document.getElementById('umId').value = isEdit ? String(userId) : '';
+  document.getElementById('userModalTitle').textContent = isEdit ? '编辑用户与权限' : '新建用户';
+  const unameInput = document.getElementById('umUsername');
+  const pwdWrap = document.getElementById('umPasswordWrap');
+  const pwdInput = document.getElementById('umPassword');
+  if (isEdit) {
+    const u = usersCache.find(x => x.id === userId);
+    if (!u) return;
+    unameInput.value = u.username;
+    unameInput.disabled = true;
+    pwdWrap.style.display = 'none';
+    pwdInput.required = false;
+    pwdInput.value = '';
+    document.getElementById('umDisplayName').value = u.display_name || '';
+    document.getElementById('umRole').value = u.role;
+    document.getElementById('umEnabled').checked = !!u.enabled;
+    renderUserPermsGrid(u.permissions, u.role === 'admin');
+  } else {
+    unameInput.value = '';
+    unameInput.disabled = false;
+    pwdWrap.style.display = '';
+    pwdInput.required = true;
+    pwdInput.value = '';
+    document.getElementById('umDisplayName').value = '';
+    document.getElementById('umRole').value = 'operator';
+    document.getElementById('umEnabled').checked = true;
+    onUserRoleChange();
+  }
+  modal.style.display = 'flex';
+}
+
+function closeUserModal() {
+  document.getElementById('userModal').style.display = 'none';
+}
+
+async function saveUserForm(event) {
+  event.preventDefault();
+  const id = document.getElementById('umId').value;
+  const role = document.getElementById('umRole').value;
+  const perms = [...document.querySelectorAll('#umPermsGrid input[name="umPerm"]:checked')].map(x => x.value);
+  const body = {
+    display_name: document.getElementById('umDisplayName').value.trim(),
+    role,
+    permissions: role === 'admin' ? (usersMeta.modules || []) : perms,
+    enabled: document.getElementById('umEnabled').checked,
+  };
+  try {
+    let r;
+    if (id) {
+      r = await fetch(`/api/users/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } else {
+      body.username = document.getElementById('umUsername').value.trim();
+      body.password = document.getElementById('umPassword').value;
+      r = await fetch('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || '保存失败');
+    closeUserModal();
+    toast(id ? '用户已更新' : '用户已创建', 'success');
+    await loadUsers();
+  } catch (e) {
+    alert(e.message || '保存失败');
+  }
+}
+
+function openUserPwdModal(userId) {
+  const u = usersCache.find(x => x.id === userId);
+  if (!u) return;
+  document.getElementById('upmId').value = String(userId);
+  document.getElementById('userPwdTitle').textContent = `重置密码 · ${u.username}`;
+  const minLen = u.username === 'admin' ? 12 : 8;
+  document.getElementById('upmHint').textContent = `新密码（至少 ${minLen} 位）`;
+  const p = document.getElementById('upmPassword');
+  const c = document.getElementById('upmConfirm');
+  p.minLength = minLen;
+  c.minLength = minLen;
+  p.value = '';
+  c.value = '';
+  document.getElementById('userPwdModal').style.display = 'flex';
+}
+
+function closeUserPwdModal() {
+  document.getElementById('userPwdModal').style.display = 'none';
+}
+
+async function saveUserPwd(event) {
+  event.preventDefault();
+  const id = document.getElementById('upmId').value;
+  const p = document.getElementById('upmPassword').value;
+  const c = document.getElementById('upmConfirm').value;
+  if (p !== c) { alert('两次输入的密码不一致'); return; }
+  try {
+    const r = await fetch(`/api/users/${id}/password`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_password: p }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || '重置失败');
+    closeUserPwdModal();
+    toast('密码已重置', 'success');
+  } catch (e) {
+    alert(e.message || '重置失败');
+  }
+}
+
+async function toggleUserEnabled(userId, nextEnabled) {
+  const u = usersCache.find(x => x.id === userId);
+  if (!u) return;
+  try {
+    const r = await fetch(`/api/users/${userId}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ display_name: u.display_name, role: u.role, permissions: u.permissions, enabled: nextEnabled }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || '操作失败');
+    toast(nextEnabled ? '已启用用户' : '已停用用户', 'success');
+    await loadUsers();
+  } catch (e) {
+    alert(e.message || '操作失败');
+  }
+}
+
+async function deleteUser(userId) {
+  const u = usersCache.find(x => x.id === userId);
+  if (!u) return;
+  if (!confirm(`确定删除用户「${u.username}」？此操作不可恢复。`)) return;
+  try {
+    const r = await fetch(`/api/users/${userId}`, { method: 'DELETE' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || '删除失败');
+    toast('用户已删除', 'success');
+    await loadUsers();
+  } catch (e) {
+    alert(e.message || '删除失败');
+  }
+}
+
+(async function bootApp() {
+  setDefaultTime();
+  await loadMe();
+  loadSummary();
+  loadQueueGroups();
+  loadHealth();
+  if (hasPerm('overview') || hasPerm('manual') || hasPerm('queue') || hasPerm('history') || hasPerm('accounts') || hasPerm('analytics') || hasPerm('watch')) {
+    loadAccounts();
+    loadWatchRules();
+    loadPosts();
+  }
+  const APP_BUILD = '__APP_BUILD__';
+  async function checkBuild() {
+    try {
+      const d = await fetch('/api/build', { cache: 'no-store' }).then(r => r.json());
+      if (d.build && d.build !== APP_BUILD && !document.getElementById('buildBanner')) {
+        const b = document.createElement('div');
+        b.id = 'buildBanner';
+        b.style.cssText = 'position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9999;background:#111827;color:#fff;padding:10px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13.5px;display:flex;gap:12px;align-items:center;';
+        b.innerHTML = '后台已更新到新版本 <button type="button" class="sm" onclick="location.reload()">刷新页面</button>';
+        document.body.appendChild(b);
+      }
+    } catch {}
+  }
+  setInterval(() => {
+    checkBuild();
+    loadHealth();
+    loadSummary();
+    if (hasPerm('overview') || hasPerm('manual') || hasPerm('queue') || hasPerm('history') || hasPerm('accounts') || hasPerm('analytics') || hasPerm('watch')) {
+      loadAccounts();
+      loadWatchRules();
+      loadPosts();
+    }
+    if (currentTab === 'overview') renderOverview();
+    if (currentTab === 'accounts') loadAccountsLive();
+  }, 15000);
+  switchTab(TAB_META[location.hash.slice(1)] ? location.hash.slice(1) : firstAllowedTab());
+})();
 </script>
 </body>
-</html>"""
+</html>""".replace("__APP_BUILD__", APP_BUILD)
 

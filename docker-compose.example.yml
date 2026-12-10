@@ -1,27 +1,35 @@
 services:
-  x-bot:
-    build:
-      context: .
-      network: host
-    container_name: x-bot
+  autosocial:
+    build: .
+    container_name: autosocial
     restart: unless-stopped
     init: true
-    ipc: host
-    network_mode: host
+    ports:
+      - "8090:8090"
     mem_limit: 1024m
     environment:
-      - TZ=Asia/Singapore
-    command: ["uvicorn", "app:app", "--app-dir", "/app/src", "--host", "0.0.0.0", "--port", "8090", "--reload", "--reload-dir", "/app/src"]
+      # Required: password for the built-in "admin" account (Basic Auth)
+      - AUTOSOCIAL_ADMIN_PASSWORD=${AUTOSOCIAL_ADMIN_PASSWORD:?set AUTOSOCIAL_ADMIN_PASSWORD in .env}
+      - AUTOSOCIAL_ADMIN_USER=${AUTOSOCIAL_ADMIN_USER:-admin}
+      # IANA timezone used for scheduling and the UI clock
+      - AUTOSOCIAL_TZ=${AUTOSOCIAL_TZ:-UTC}
+      # Optional: default AI provider key/model (can also be set in the UI)
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - XBOT_AI_MODEL=${XBOT_AI_MODEL:-}
     volumes:
       - ./data:/app/data
-      - /volume1:/app/nas_root
-      - ./:/app/src:ro
+      # Your media library. Change the left side to your own folder.
+      # Drop ":ro" if you want the app to move over-length videos into a separate folder.
+      - /volume1:/app/nas_root:ro
 
-  # Optional: required for Buffer to fetch NAS media over HTTPS
+  # Optional: only needed if you publish to X/Threads/etc. via Buffer with media,
+  # because Buffer must fetch media over public HTTPS. Start it with:
+  #   docker compose --profile tunnel up -d
   cloudflared:
     image: cloudflare/cloudflared:latest
-    container_name: x-bot-tunnel
+    container_name: autosocial-tunnel
     restart: unless-stopped
+    profiles: ["tunnel"]
     network_mode: host
     mem_limit: 128m
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN}
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN:-}
