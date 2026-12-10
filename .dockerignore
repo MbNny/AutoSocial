@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!app.py
+!requirements.txt
+!i18n/
+!i18n/*.json

@@ -52,11 +52,12 @@ cd autosocial
 cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
 # 编辑 .env：设置 AUTOSOCIAL_ADMIN_PASSWORD 和 AUTOSOCIAL_TZ
-# 编辑 docker-compose.yml：把 "/volume1" 改成你的素材文件夹
+# 可选：在 .env 中用 AUTOSOCIAL_MEDIA_PATH 指定现有素材文件夹
+mkdir -p media
 docker compose up -d --build
 ```
 
-打开 `http://<主机IP>:8090`，用户名 `admin`，密码是 `.env` 里设置的密码。登录后在「设置」里添加 Buffer API key、Bluesky 账号或 Telegram 机器人。
+打开 `http://127.0.0.1:8090`，用户名 `admin`，密码是 `.env` 里设置的密码。登录后在「设置」里添加 Buffer API key、Bluesky 账号或 Telegram 机器人。
 
 ## 配置
 
@@ -69,6 +70,8 @@ docker compose up -d --build
 | `AUTOSOCIAL_LANG` | 否 | `en` | 默认界面语言：`en` 或 `zh-CN`。每个浏览器都可以在侧边栏底部的语言菜单里切换。 |
 | `AUTOSOCIAL_TZ` | 否 | 先读 `TZ`，否则 `UTC` | IANA 时区名（例如 `Asia/Shanghai`、`Asia/Singapore`），用于排程、活跃时段和界面时钟。 |
 | `AUTOSOCIAL_DATA_DIR` | 否 | `/app/data` | 数据库、设置、缩略图和备份的位置，请挂载为数据卷。 |
+| `AUTOSOCIAL_MEDIA_PATH` | 否 | `./media` | Compose 挂载的宿主机素材目录。 |
+| `AUTOSOCIAL_PORT` | 否 | `8090` | Compose 绑定到本机的后台端口。 |
 | `AUTOSOCIAL_MEDIA_DIR` | 否 | `/app/nas_root` | 容器内素材库的根目录。 |
 | `OPENAI_API_KEY` | 否 | – | 界面里没有保存 AI key 时使用的默认 key。 |
 | `XBOT_AI_MODEL` | 否 | – | 界面里没有保存模型时使用的默认模型名。 |
@@ -101,9 +104,9 @@ docker compose up -d --build
 
 Buffer 需要从公网地址下载素材，所以通过 Buffer 发图片或视频时，`/public-media/*` 必须能通过 HTTPS 访问。可以用 Cloudflare Tunnel 实现：
 
-1. 在 Cloudflare Zero Trust 里创建一个隧道和一个公共主机名（例如 `media.example.com`），指向 `http://localhost:8090`。
-2. **把这个主机名限制在路径 `^/public-media/.*$`**，其他路径一律返回 404。后台虽然有登录保护，但仍然不应该暴露在公网上。
-3. 把隧道 token 写进 `.env` 的 `CLOUDFLARED_TOKEN`，然后用 `docker compose --profile tunnel up -d` 启动。
+1. 在 Cloudflare Zero Trust 里创建一个隧道和一个公共主机名（例如 `media.example.com`），指向 `http://media-relay:8080`。
+2. 内置中转仅允许 GET 和 HEAD 请求访问格式正确的公开媒体路径。确认公网域名访问 `/` 和 `/api/accounts` 时均返回 404。
+3. 把隧道 token 写进 `.env` 的 `CLOUDFLARED_TOKEN`，然后用 `docker compose --profile media-tunnel up -d` 启动。
 4. 在界面里把 Buffer 设置里的「公网媒体域名」设为 `https://media.example.com`。
 
 只发文字的 Buffer 帖子、Bluesky 和 Telegram 都不需要这个中转。

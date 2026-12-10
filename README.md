@@ -52,11 +52,12 @@ cd autosocial
 cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
 # edit .env: set AUTOSOCIAL_ADMIN_PASSWORD and AUTOSOCIAL_TZ
-# edit docker-compose.yml: change "/volume1" to your media folder
+# optional: set AUTOSOCIAL_MEDIA_PATH in .env to an existing media folder
+mkdir -p media
 docker compose up -d --build
 ```
 
-Open `http://<host-ip>:8090`, sign in as `admin` with the password from `.env`, then add your Buffer API key, Bluesky account, or Telegram bot under **Settings**.
+Open `http://127.0.0.1:8090`, sign in as `admin` with the password from `.env`, then add your Buffer API key, Bluesky account, or Telegram bot under **Settings**.
 
 ## Configuration
 
@@ -69,6 +70,8 @@ Settings are environment variables. Put them in `.env`, which Compose reads auto
 | `AUTOSOCIAL_LANG` | no | `en` | Default UI language: `en` or `zh-CN`. Each browser can switch with the language menu at the bottom of the sidebar. |
 | `AUTOSOCIAL_TZ` | no | `TZ`, then `UTC` | IANA timezone (e.g. `America/New_York`, `Asia/Tokyo`) for schedules, active windows, and the UI clock. |
 | `AUTOSOCIAL_DATA_DIR` | no | `/app/data` | Database, settings, thumbnails, and backups. Mount it as a volume. |
+| `AUTOSOCIAL_MEDIA_PATH` | no | `./media` | Host folder mounted as the media library by Compose. |
+| `AUTOSOCIAL_PORT` | no | `8090` | Local dashboard port published by Compose. |
 | `AUTOSOCIAL_MEDIA_DIR` | no | `/app/nas_root` | Root of your media library inside the container. |
 | `OPENAI_API_KEY` | no | – | Default AI key if none is saved in the UI. |
 | `XBOT_AI_MODEL` | no | – | Default AI model name if none is saved in the UI. |
@@ -101,9 +104,9 @@ AutoSocial runs anywhere Docker runs. Whichever option you choose, set `AUTOSOCI
 
 Buffer downloads media from a public URL, so media posts through Buffer need HTTPS access to `/public-media/*`. One way to do this is Cloudflare Tunnel:
 
-1. In Cloudflare Zero Trust, create a tunnel and a public hostname (e.g. `media.example.com`) that points to `http://localhost:8090`.
-2. **Limit the hostname to the path `^/public-media/.*$`** and return 404 for everything else. The admin UI has a login, but it should still not be reachable from the internet.
-3. Put the tunnel token in `.env` as `CLOUDFLARED_TOKEN` and start with `docker compose --profile tunnel up -d`.
+1. In Cloudflare Zero Trust, create a tunnel and a public hostname (e.g. `media.example.com`) that points to `http://media-relay:8080`.
+2. The included relay serves only GET and HEAD requests for validly formatted public media paths. Verify that the public hostname returns 404 for `/` and `/api/accounts`.
+3. Put the tunnel token in `.env` as `CLOUDFLARED_TOKEN` and start with `docker compose --profile media-tunnel up -d`.
 4. In the UI, set the Buffer **Public media domain** to `https://media.example.com`.
 
 Text-only Buffer posts, Bluesky, and Telegram do not need the relay.

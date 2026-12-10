@@ -1,37 +1,45 @@
 services:
   autosocial:
     build: .
-    container_name: autosocial
     restart: unless-stopped
     init: true
     ports:
-      - "8090:8090"
-    mem_limit: 1024m
+      - "127.0.0.1:${AUTOSOCIAL_PORT:-8090}:8090"
     environment:
-      # Required: password for the built-in "admin" account (Basic Auth)
-      - AUTOSOCIAL_ADMIN_PASSWORD=${AUTOSOCIAL_ADMIN_PASSWORD:?set AUTOSOCIAL_ADMIN_PASSWORD in .env}
-      - AUTOSOCIAL_ADMIN_USER=${AUTOSOCIAL_ADMIN_USER:-admin}
-      # IANA timezone used for scheduling and the UI clock
-      - AUTOSOCIAL_TZ=${AUTOSOCIAL_TZ:-UTC}
-      # UI language: en (default) or zh-CN
-      - AUTOSOCIAL_LANG=${AUTOSOCIAL_LANG:-en}
-      # Optional: default AI provider key/model (can also be set in the UI)
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - XBOT_AI_MODEL=${XBOT_AI_MODEL:-}
+      AUTOSOCIAL_TZ: "${AUTOSOCIAL_TZ:-UTC}"
+      AUTOSOCIAL_LANG: "${AUTOSOCIAL_LANG:-en}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      XBOT_AI_MODEL: "${XBOT_AI_MODEL:-}"
+      AUTOSOCIAL_ADMIN_USER: "${AUTOSOCIAL_ADMIN_USER:-admin}"
+      AUTOSOCIAL_ADMIN_PASSWORD: "${AUTOSOCIAL_ADMIN_PASSWORD:?Set AUTOSOCIAL_ADMIN_PASSWORD in .env}"
     volumes:
-      - ./data:/app/data
-      # Your media library. Change the left side to your own folder.
-      # Drop ":ro" if you want the app to move over-length videos into a separate folder.
-      - /volume1:/app/nas_root:ro
+      - "./data:/app/data"
+      - "${AUTOSOCIAL_MEDIA_PATH:-./media}:/app/nas_root:ro"
 
-  # Optional: only needed if you publish to X/Threads/etc. via Buffer with media,
-  # because Buffer must fetch media over public HTTPS. Start it with:
-  #   docker compose --profile tunnel up -d
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: autosocial-tunnel
+  # Optional public media relay. Direct the tunnel to media-relay:8080.
+  media-relay:
+    profiles: ["media-tunnel"]
+    image: nginx:stable-alpine
     restart: unless-stopped
-    profiles: ["tunnel"]
-    network_mode: host
-    mem_limit: 128m
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN:-}
+    depends_on:
+      - autosocial
+    networks:
+      - default
+      - tunnel
+    volumes:
+      - "./media-relay.conf:/etc/nginx/conf.d/default.conf:ro"
+
+  cloudflared:
+    profiles: ["media-tunnel"]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - media-relay
+    networks:
+      - tunnel
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARED_TOKEN:-}"
+    command: tunnel --no-autoupdate run
+
+networks:
+  tunnel:
