@@ -22,7 +22,7 @@ from datetime import timezone
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request as WebRequest, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 TZ = ZoneInfo(os.environ.get("AUTOSOCIAL_TZ") or os.environ.get("TZ") or "UTC")
@@ -277,6 +278,30 @@ def init_db():
             )
             """
         )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS content_categories (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                time TEXT NOT NULL, weekdays TEXT NOT NULL, enabled INTEGER NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1, last_slot TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS content_drafts (
+                id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL, body TEXT NOT NULL,
+                category_id INTEGER, status TEXT NOT NULL DEFAULT 'draft', version INTEGER NOT NULL DEFAULT 1,
+                review_note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+                run_count INTEGER NOT NULL DEFAULT 0, repeat_limit INTEGER NOT NULL DEFAULT 0,
+                last_queued TEXT, schedule_error TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS content_deliveries (
+                draft_id INTEGER NOT NULL, run INTEGER NOT NULL, post_id INTEGER NOT NULL UNIQUE,
+                account TEXT NOT NULL, remote_status TEXT, remote_error TEXT,
+                checked_at TEXT, published_at TEXT, PRIMARY KEY (draft_id, run, post_id)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_content_drafts_category ON content_drafts(category_id, status)")
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()]
         if "account" not in cols:
             conn.execute("ALTER TABLE posts ADD COLUMN account TEXT NOT NULL DEFAULT 'default'")
@@ -1475,6 +1500,8 @@ async def publish_post_by_id(post_id: int):
                 (post_id, account, result.url, result.remote_post_id, row["sha256"], row["file_name"], content, now, now),
             )
             auto_link_native_post_id(conn, post_id, row["platform"], result.url)
+            if connector == "atproto":
+                conn.execute("UPDATE content_deliveries SET published_at = ? WHERE post_id = ?", (now, post_id))
 
 
 def compute_file_sha256_simple(file_path: Path) -> Optional[str]:
@@ -1953,7 +1980,13 @@ def cleanup_sent_posts(days: Optional[int] = None):
             return 0
         cutoff = (datetime.now(TZ) - timedelta(days=days)).isoformat(timespec="seconds")
         rows = conn.execute(
-            "SELECT id, image_path, screenshot_path FROM posts WHERE status IN ('sent', 'deleted_on_x') AND sent_at IS NOT NULL AND sent_at <= ?",
+            """SELECT id, image_path, screenshot_path FROM posts
+               WHERE status IN ('sent', 'deleted_on_x') AND sent_at IS NOT NULL AND sent_at <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM content_deliveries cd
+                   WHERE cd.post_id = posts.id AND cd.published_at IS NULL AND posts.connector = 'buffer'
+                     AND COALESCE(cd.remote_status, '') <> 'error'
+               )""",
             (cutoff,),
         ).fetchall()
         for r in rows:
@@ -2050,6 +2083,8 @@ async def lifespan(app: FastAPI):
     # weekly_slots disabled
     scheduler.add_job(check_due_posts, "interval", seconds=30, id="check_due", replace_existing=True)
     scheduler.add_job(reconcile_buffer_job, "interval", minutes=2, id="reconcile_buffer", replace_existing=True, max_instances=1, coalesce=True)
+    scheduler.add_job(content_confirm_job, "interval", minutes=2, id="content_confirm", replace_existing=True, max_instances=1, coalesce=True)
+    scheduler.add_job(content_schedule_job, "interval", seconds=30, id="content_schedule", replace_existing=True, max_instances=1, coalesce=True)
     scheduler.add_job(daily_maintenance, "cron", hour=4, minute=10, id="daily_backup", replace_existing=True)
     scheduler.add_job(periodic_maintenance, "interval", minutes=30, id="normalize_accounts", replace_existing=True)
     scheduler.start()
@@ -2258,6 +2293,8 @@ def check_route_permission(user: dict, method: str, path: str) -> Optional[str]:
         or path.startswith("/api/media-settings")
     ):
         return None if "settings" in perms else "当前账号没有「系统设置」权限"
+    if path == "/api/content" or path.startswith("/api/content/"):
+        return None if "manual" in perms else "当前账号没有发帖权限"
     if path.startswith("/api/watch-rules") or path.startswith("/api/fingerprints"):
         return None if "watch" in perms else "当前账号没有「自动取料」权限"
     if path.startswith("/api/text-categories") or path.startswith("/api/text-assets"):
@@ -3821,7 +3858,8 @@ def get_summary():
         fps = conn.execute("SELECT account, status, COUNT(*) as c FROM used_fingerprints GROUP BY account, status").fetchall()
         anas = conn.execute("SELECT account, SUM(views) as v, SUM(likes) as l FROM tweet_analytics GROUP BY account").fetchall()
 
-    acc_names = sorted(set(known_account_names() + [r["account"] for r in posts]))
+    connected = set(content_accounts())
+    acc_names = sorted(connected | {r["account"] or "default" for r in posts})
     by_acc = {
         a: {"account": a, "today_sent": 0, "d7_sent": 0, "total_sent": 0, "pending": 0, "failed": 0, "deleted_on_x": 0, "fp_used": 0, "fp_long": 0, "views": 0, "likes": 0}
         for a in acc_names
@@ -3833,8 +3871,6 @@ def get_summary():
         a = r["account"] or "default"
         st = r["status"]
         sent_day = (r["sent_at"] or "")[:10]
-        if a not in by_acc:
-            by_acc[a] = {"account": a, "today_sent": 0, "d7_sent": 0, "total_sent": 0, "pending": 0, "failed": 0, "deleted_on_x": 0, "fp_used": 0, "fp_long": 0, "views": 0, "likes": 0}
 
         if st in ("sent", "deleted_on_x"):
             by_acc[a]["total_sent"] += 1
@@ -3876,7 +3912,9 @@ def get_summary():
 
     return {
         "overall": overall,
-        "by_account": list(by_acc.values()),
+        "by_account": [stats for account, stats in by_acc.items() if account in connected],
+        "views": sum(row["v"] or 0 for row in anas),
+        "likes": sum(row["l"] or 0 for row in anas),
         "daily": [{"date": d, "count": daily_counts[d]} for d in days_list],
     }
 
@@ -6312,6 +6350,383 @@ def api_build():
     return {"build": APP_BUILD}
 
 
+CONTENT_MEDIA_DIR = DATA_DIR / "content-media"
+CONTENT_MEDIA_LIMIT = 512 * 1024 * 1024
+
+
+class ContentTarget(BaseModel):
+    account: str = Field(min_length=1, max_length=100)
+    content: Optional[str] = Field(default=None, max_length=30000)
+    scheduled_at: Optional[str] = Field(default=None, max_length=40)
+    media: Optional[str] = Field(default=None, max_length=4096)
+
+
+class ContentDraft(BaseModel):
+    title: str = Field(default="", max_length=160)
+    content: str = Field(default="", max_length=30000)
+    media: str = Field(default="", max_length=4096)
+    category_id: Optional[int] = None
+    cooldown_days: int = Field(default=7, ge=1, le=365)
+    repeat_limit: int = Field(default=0, ge=0, le=50)
+    targets: list[ContentTarget] = Field(default_factory=list, max_length=50)
+    version: int = 0
+
+
+class ContentDecision(BaseModel):
+    action: Literal["submit", "withdraw", "approve", "return", "archive"]
+    version: int
+    note: str = Field(default="", max_length=2000)
+
+
+class ContentCategory(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    weekdays: list[int] = Field(min_length=1, max_length=7)
+    enabled: bool = True
+    version: int = 0
+
+
+def content_accounts() -> dict:
+    cfg = get_buffer_settings()
+    platforms = {name: cfg["channel_platforms"].get(name, "x") for name in cfg["channel_map"]}
+    platforms.update({name: "bsky" for name in get_bsky_accounts()})
+    return platforms
+
+
+def content_media_file(ref: str) -> tuple[Path, str]:
+    if ref.startswith("upload:"):
+        token = ref.removeprefix("upload:")
+        if re.fullmatch(r"[a-f0-9]{32}\.[a-z0-9]+", token):
+            candidate = (CONTENT_MEDIA_DIR / token).resolve()
+            if candidate.is_relative_to(CONTENT_MEDIA_DIR.resolve()) and candidate.is_file() and candidate.suffix in MEDIA_EXTS:
+                return candidate, candidate.name
+        raise HTTPException(400, "找不到上传的素材")
+    return _resolve_nas_media_file(ref)
+
+
+def content_variants(data: ContentDraft, platforms: dict, now: datetime, require_future: bool) -> list[tuple]:
+    if not data.title.strip() or not data.targets:
+        raise HTTPException(400, "请填写草稿标题并选择至少一个目标账号")
+    variants = []
+    accounts = set()
+    media_cache = {}
+    for target in data.targets:
+        if target.account not in platforms or target.account in accounts:
+            raise HTTPException(400, f"目标账号未连接或重复：{target.account}")
+        accounts.add(target.account)
+        text = (data.content if target.content is None else target.content).strip()
+        ref = (data.media if target.media is None else target.media).strip()
+        if ref and ref not in media_cache:
+            try:
+                path, _ = content_media_file(ref)
+            except HTTPException as exc:
+                raise HTTPException(400, f"{target.account}：{exc.detail}") from exc
+            fingerprint = compute_file_sha256_simple(path)
+            if not fingerprint:
+                raise HTTPException(400, f"无法读取素材：{target.account}")
+            media_cache[ref] = (path, fingerprint, path.name)
+        path, fingerprint, name = media_cache[ref] if ref else (None, None, None)
+        error = buffer_media_error(platforms[target.account], path.suffix.lower() if path else "")
+        if error or (not text and not path):
+            raise HTTPException(400, f"{target.account}：{error or '请填写文案或选择素材'}")
+        scheduled = parse_iso(target.scheduled_at)
+        if data.category_id is None and (not scheduled or (require_future and scheduled <= now)):
+            raise HTTPException(400, f"请为 {target.account} 选择未来的发布时间")
+        variants.append((target.account, platforms[target.account], text, str(path) if path else None, fingerprint, name, scheduled))
+    return variants
+
+
+def content_enqueue(conn, draft, variants: list[tuple], now: datetime, slot: Optional[datetime] = None):
+    run = draft["run_count"] + 1
+    stamp = now.isoformat(timespec="seconds")
+    for account, platform, text, path, fingerprint, name, scheduled in variants:
+        when = (slot or scheduled).isoformat(timespec="seconds")
+        post_id = conn.execute(
+            """INSERT INTO posts (account, content, image_path, sha256, file_name, scheduled_at, created_at, platform)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (account, text, path, fingerprint, name, when, stamp, platform),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO content_deliveries (draft_id, run, post_id, account) VALUES (?, ?, ?, ?)",
+            (draft["id"], run, post_id, account),
+        )
+    conn.execute(
+        "UPDATE content_drafts SET run_count = ?, last_queued = ?, schedule_error = NULL WHERE id = ?",
+        (run, stamp, draft["id"]),
+    )
+
+
+CONTENT_BUFFER_STATUS_QUERY = """
+query ContentPostStatus($id: PostId!) {
+  post(input: {id: $id}) { id status sentAt externalLink error { message } }
+}
+"""
+
+
+def content_confirm_buffer():
+    now = datetime.now(TZ)
+    cutoff = (now - timedelta(minutes=5)).isoformat(timespec="seconds")
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT cd.post_id, p.account, p.buffer_post_id FROM content_deliveries cd
+               JOIN posts p ON p.id = cd.post_id
+               WHERE cd.published_at IS NULL AND (cd.checked_at IS NULL OR cd.checked_at <= ?)
+                 AND p.buffer_post_id IS NOT NULL AND p.connector = 'buffer' AND p.status = 'sent'
+               ORDER BY cd.checked_at, cd.post_id LIMIT 10""", (cutoff,),
+        ).fetchall()
+    stamp = now.isoformat(timespec="seconds")
+    for row in rows:
+        config = get_buffer_settings(row["account"])
+        post = {}
+        if config["api_key"]:
+            try:
+                result = buffer_graphql(CONTENT_BUFFER_STATUS_QUERY, {"id": row["buffer_post_id"]}, config["api_key"])
+                post = result.get("post") or {}
+            except RuntimeError:
+                pass
+        status = post.get("status")
+        sent_at = parse_iso(post.get("sentAt")) if status == "sent" else None
+        message = (post.get("error") or {}).get("message")
+        with get_db() as conn:
+            conn.execute(
+                """UPDATE content_deliveries
+                   SET checked_at = ?, remote_status = COALESCE(?, remote_status),
+                       remote_error = CASE WHEN ? IS NOT NULL THEN ? ELSE remote_error END,
+                       published_at = COALESCE(?, published_at)
+                   WHERE post_id = ? AND published_at IS NULL""",
+                (stamp, status, status, message, (sent_at or now).isoformat(timespec="seconds") if status == "sent" else None, row["post_id"]),
+            )
+            url = post.get("externalLink")
+            if status == "sent" and url and url.startswith(("https://", "http://")):
+                conn.execute("UPDATE posts SET tweet_url = ? WHERE id = ? AND buffer_post_id = ?", (url, row["post_id"], row["buffer_post_id"]))
+
+
+async def content_confirm_job():
+    await asyncio.to_thread(content_confirm_buffer)
+
+
+def content_category_tick(now: Optional[datetime] = None):
+    now = now or datetime.now(TZ)
+    with get_db() as conn:
+        categories = conn.execute("SELECT * FROM content_categories WHERE enabled = 1").fetchall()
+    if not categories:
+        return
+    platforms = content_accounts()
+    paused = paused_accounts()
+    for category in categories:
+        hour, minute = map(int, category["time"].split(":"))
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        slot_key = slot.date().isoformat()
+        if not timedelta(0) <= now - slot < timedelta(minutes=5) or now.weekday() not in json.loads(category["weekdays"]):
+            continue
+        if category["last_slot"] == slot_key:
+            continue
+        with get_db() as conn:
+            drafts = conn.execute(
+                """SELECT d.*, (SELECT MAX(cd.published_at) FROM content_deliveries cd
+                     WHERE cd.draft_id = d.id AND cd.run = d.run_count) AS latest_published
+                   FROM content_drafts d WHERE d.category_id = ? AND d.status = 'approved'
+                   AND (d.run_count = 0 OR (d.run_count <= d.repeat_limit AND NOT EXISTS (
+                     SELECT 1 FROM content_deliveries cd WHERE cd.draft_id = d.id AND cd.run = d.run_count
+                       AND (cd.published_at IS NULL OR cd.published_at > ?)
+                   )))
+                   ORDER BY d.run_count, d.last_queued, d.id""",
+                (category["id"], now.isoformat(timespec="seconds")),
+            ).fetchall()
+        for draft in drafts:
+            data = ContentDraft.model_validate_json(draft["body"])
+            latest = parse_iso(draft["latest_published"])
+            if latest and now - latest < timedelta(days=data.cooldown_days):
+                continue
+            if any(target.account.lower() in paused for target in data.targets):
+                continue
+            try:
+                variants = content_variants(data, platforms, now, require_future=False)
+            except HTTPException as exc:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE content_drafts SET schedule_error = ? WHERE id = ? AND version = ?",
+                        (exc.detail, draft["id"], draft["version"]),
+                    )
+                continue
+            with get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute("SELECT * FROM content_categories WHERE id = ?", (category["id"],)).fetchone()
+                if not current["enabled"] or current["version"] != category["version"] or current["last_slot"] == slot_key:
+                    break
+                current_draft = conn.execute("SELECT * FROM content_drafts WHERE id = ?", (draft["id"],)).fetchone()
+                if current_draft["version"] != draft["version"] or current_draft["run_count"] != draft["run_count"]:
+                    continue
+                content_enqueue(conn, draft, variants, now, slot)
+                conn.execute("UPDATE content_categories SET last_slot = ? WHERE id = ?", (slot_key, category["id"]))
+                break
+
+
+async def content_schedule_job():
+    await asyncio.to_thread(content_category_tick)
+
+
+def content_get_draft(conn, draft_id: int, user: dict, version: int):
+    row = conn.execute("SELECT * FROM content_drafts WHERE id = ?", (draft_id,)).fetchone()
+    if not row or (row["author_id"] != user["id"] and user["role"] != "admin"):
+        raise HTTPException(404, "找不到草稿")
+    if row["version"] != version:
+        raise HTTPException(409, "草稿已更新，请重新加载")
+    return row
+
+
+@app.get("/api/content")
+def content_index(request: WebRequest):
+    user = request.state.user
+    admin = user["role"] == "admin"
+    with get_db() as conn:
+        categories = [dict(row) for row in conn.execute("SELECT * FROM content_categories ORDER BY name")]
+        drafts = []
+        for row in conn.execute(
+            """SELECT d.*, u.username AS author FROM content_drafts d LEFT JOIN users u ON d.author_id = u.id
+               WHERE (? OR d.author_id = ?) ORDER BY d.status = 'review' DESC, d.updated_at DESC, d.id DESC""",
+            (admin, user["id"]),
+        ):
+            draft = dict(row)
+            draft["data"] = json.loads(draft.pop("body"))
+            draft["deliveries"] = [dict(delivery) for delivery in conn.execute(
+                """SELECT cd.post_id, cd.account, CASE
+                       WHEN cd.published_at IS NOT NULL THEN 'published'
+                       WHEN cd.remote_status = 'error' THEN 'platform_failed'
+                       WHEN p.connector = 'buffer' AND p.status = 'sent' THEN 'buffer_accepted'
+                       ELSE COALESCE(p.status, 'removed') END AS status,
+                       p.scheduled_at, COALESCE(cd.remote_error, p.error_msg) AS error_msg, p.tweet_url
+                   FROM content_deliveries cd LEFT JOIN posts p ON p.id = cd.post_id
+                   WHERE cd.draft_id = ? AND cd.run = ? ORDER BY cd.post_id""",
+                (row["id"], row["run_count"]),
+            )]
+            drafts.append(draft)
+    return {"categories": categories, "drafts": drafts, "accounts": content_accounts(), "admin": admin, "timezone": TZ.key}
+
+
+@app.get("/api/content/media")
+def content_preview_media(ref: str):
+    path, _ = content_media_file(ref)
+    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
+
+@app.post("/api/content/media")
+def content_upload(media: UploadFile = File(...)):
+    suffix = Path(media.filename or "").suffix.lower()
+    if suffix not in MEDIA_EXTS:
+        raise HTTPException(400, "不支持的媒体文件格式")
+    if media.size is not None and not 0 < media.size <= CONTENT_MEDIA_LIMIT:
+        raise HTTPException(413, "素材必须小于或等于 512 MB，且不能为空")
+    CONTENT_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex + suffix
+    path = CONTENT_MEDIA_DIR / token
+    written = 0
+    try:
+        with path.open("xb") as output:
+            while chunk := media.file.read(1024 * 1024):
+                written += len(chunk)
+                if written > CONTENT_MEDIA_LIMIT:
+                    raise HTTPException(413, "素材必须小于或等于 512 MB，且不能为空")
+                output.write(chunk)
+        if not written:
+            raise HTTPException(400, "素材不能为空")
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"ref": "upload:" + token, "name": Path(media.filename).name}
+
+
+@app.put("/api/content/categories/{category_id}")
+def content_save_category(category_id: int, data: ContentCategory, request: WebRequest):
+    if request.state.user["role"] != "admin":
+        raise HTTPException(403, "仅管理员可管理主题排期")
+    if category_id < 0 or not data.name.strip() or any(day not in range(7) for day in data.weekdays):
+        raise HTTPException(400, "请输入主题名称并选择有效的发布日")
+    values = (data.name.strip(), data.time, json.dumps(sorted(set(data.weekdays))), data.enabled)
+    with get_db() as conn:
+        try:
+            if category_id:
+                if not conn.execute(
+                    """UPDATE content_categories SET name = ?, time = ?, weekdays = ?, enabled = ?, version = version + 1
+                       WHERE id = ? AND version = ?""", (*values, category_id, data.version),
+                ).rowcount:
+                    raise HTTPException(409, "主题已更新，请重新加载")
+            else:
+                category_id = conn.execute(
+                    "INSERT INTO content_categories (name, time, weekdays, enabled) VALUES (?, ?, ?, ?)", values,
+                ).lastrowid
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "主题名称已存在") from exc
+    return {"id": category_id}
+
+
+@app.put("/api/content/drafts/{draft_id}")
+def content_save_draft(draft_id: int, data: ContentDraft, request: WebRequest):
+    user = request.state.user
+    body = data.model_dump_json(exclude={"version"})
+    stamp = datetime.now(TZ).isoformat(timespec="seconds")
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if data.category_id is not None and not conn.execute(
+            "SELECT 1 FROM content_categories WHERE id = ?", (data.category_id,),
+        ).fetchone():
+            raise HTTPException(400, "找不到主题")
+        if draft_id:
+            draft = content_get_draft(conn, draft_id, user, data.version)
+            if draft["status"] not in {"draft", "returned"}:
+                raise HTTPException(409, "只能编辑草稿或退回的内容")
+            conn.execute(
+                "UPDATE content_drafts SET body = ?, category_id = ?, repeat_limit = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+                (body, data.category_id, data.repeat_limit, stamp, draft_id),
+            )
+        else:
+            draft_id = conn.execute(
+                "INSERT INTO content_drafts (author_id, body, category_id, repeat_limit, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (user["id"], body, data.category_id, data.repeat_limit, stamp),
+            ).lastrowid
+    return {"id": draft_id}
+
+
+@app.post("/api/content/drafts/{draft_id}/decision")
+def content_decide(draft_id: int, data: ContentDecision, request: WebRequest):
+    user = request.state.user
+    if data.action in {"approve", "return"} and user["role"] != "admin":
+        raise HTTPException(403, "仅管理员可审核草稿")
+    new_status = {
+        "submit": "review", "withdraw": "draft", "approve": "approved", "return": "returned", "archive": "archived",
+    }[data.action]
+    allowed = {
+        "submit": {"draft", "returned"}, "withdraw": {"review"}, "approve": {"review"},
+        "return": {"review"}, "archive": {"draft", "returned", "approved"},
+    }[data.action]
+    now = datetime.now(TZ)
+    # Expensive media reads run before the write transaction. The version is checked again before enqueueing.
+    if data.action in {"submit", "approve"}:
+        with get_db() as conn:
+            snapshot = content_get_draft(conn, draft_id, user, data.version)
+        if snapshot["status"] not in allowed:
+            raise HTTPException(409, "当前草稿状态不允许此操作")
+        work = ContentDraft.model_validate_json(snapshot["body"])
+        variants = content_variants(work, content_accounts(), now, require_future=True)
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        draft = content_get_draft(conn, draft_id, user, data.version)
+        if draft["status"] not in allowed:
+            raise HTTPException(409, "当前草稿状态不允许此操作")
+        if data.action == "approve" and draft["category_id"] is None:
+            now = datetime.now(TZ)
+            if any(variant[-1] <= now for variant in variants):
+                raise HTTPException(400, "发布时间已过，请退回草稿并调整排期")
+            content_enqueue(conn, draft, variants, now)
+        note = data.note.strip() if data.action in {"approve", "return"} else draft["review_note"]
+        conn.execute(
+            """UPDATE content_drafts SET status = ?, review_note = ?, updated_at = ?, version = version + 1
+               WHERE id = ?""",
+            (new_status, note, now.isoformat(timespec="seconds"), draft_id),
+        )
+    return {"status": new_status}
+
+
 @functools.lru_cache(maxsize=None)
 def render_index(lang: str) -> str:
     options = "".join(
@@ -6763,6 +7178,61 @@ def _index_source() -> str:
       <button type="button" class="sec" id="manualModeTelegram" aria-pressed="false" onclick="showManualPlatform('telegram')">✈ Telegram 选料直发</button>
     </div>
     <div id="manualSocialPanel">
+    <div class="card" id="contentWorkspace">
+      <div class="card-h">
+        <h3>多平台内容工作台</h3>
+        <div class="actions">
+          <button type="button" class="sec sm" onclick="contentLoad()">刷新内容</button>
+          <button type="button" class="sm" onclick="contentEdit(0)">新建内容草稿</button>
+        </div>
+      </div>
+      <p class="muted" id="contentStatus" role="status"></p>
+      <form id="contentEditor" onsubmit="contentSave(event)" hidden>
+        <div class="fgrid">
+          <label class="field"><span class="lbl">草稿标题</span><input id="contentTitle" maxlength="160" required></label>
+          <label class="field"><span class="lbl">发布方式</span><select id="contentCategory" onchange="contentRenderTargets()"></select></label>
+        </div>
+        <label class="field"><span class="lbl">主文案</span><textarea id="contentMain" rows="3" maxlength="30000"></textarea></label>
+        <div class="row">
+          <button type="button" class="sec sm" onclick="contentPickMedia(-1)">选择 NAS 素材</button>
+          <label class="file-btn">上传素材<input type="file" accept="image/*,video/*" onchange="contentUpload(this, -1)"></label>
+          <button type="button" class="ghost sm" onclick="contentSetMedia(-1, '')">移除素材</button>
+          <span id="contentSharedMedia" class="muted"></span>
+          <button type="button" class="ghost sm" onclick="contentPreview(-1)">预览素材</button>
+        </div>
+        <div class="fgrid" id="contentRepeatFields" hidden>
+          <label class="field"><span class="lbl">重发上限（0 为只发一次）</span><input id="contentRepeat" type="number" min="0" max="50" value="0" required></label>
+          <label class="field"><span class="lbl">每轮最少间隔天数</span><input id="contentCooldown" type="number" min="1" max="365" value="7" required></label>
+        </div>
+        <div class="row">
+          <label for="contentAccount">添加目标账号</label>
+          <select id="contentAccount"></select>
+          <button type="button" class="sec sm" onclick="contentAddTarget()">添加账号</button>
+        </div>
+        <p id="contentTimezone" class="muted"></p>
+        <div id="contentTargets"></div>
+        <div class="row">
+          <button type="submit">保存草稿</button>
+          <button type="button" class="sec" id="contentCloseEditor" onclick="document.getElementById('contentEditor').hidden = true">关闭编辑</button>
+        </div>
+      </form>
+      <div id="contentItems"></div>
+      <details id="contentCategoryPanel" hidden>
+        <summary>内容主题排期</summary>
+        <p class="muted">每个发布日按主题取一篇已审核内容。新内容优先，后续循环须等上一轮全部完成并达到冷却期。</p>
+        <div id="contentCategories"></div>
+        <button type="button" class="sec sm" onclick="contentEditCategory(0)">新建发布主题</button>
+        <form id="contentCategoryEditor" onsubmit="contentSaveCategory(event)" hidden>
+          <div class="fgrid">
+            <label class="field"><span class="lbl">主题名称</span><input id="contentCategoryName" required maxlength="100"></label>
+            <label class="field"><span class="lbl">主题发布时间</span><input id="contentCategoryTime" type="time" required></label>
+          </div>
+          <fieldset><legend>发布日</legend><div id="contentWeekdays" class="row"></div></fieldset>
+          <label><input type="checkbox" id="contentCategoryEnabled" checked> 启用主题排期</label>
+          <div class="row"><button type="submit">保存主题</button></div>
+        </form>
+      </details>
+    </div>
     <p class="page-desc">单条或批量发帖。选好素材后，每个文件生成一行，可在下方逐条修改文案和时间。</p>
     <div class="card">
       <div class="card-h"><span class="step">1</span><h3>发到哪里</h3></div>
@@ -7807,8 +8277,8 @@ async function renderOverview() {
   const s = lastSummary;
   if (s) {
     const o = s.overall;
-    const views = s.by_account.reduce((a, b) => a + (b.views || 0), 0);
-    const likes = s.by_account.reduce((a, b) => a + (b.likes || 0), 0);
+    const views = s.views;
+    const likes = s.likes;
     document.getElementById('ovKpis').innerHTML =
       kpiCard('今日已发', o.today_sent, `近 7 天 ${o.d7_sent} 条`) +
       kpiCard('待发', o.pending, '点击查看队列', '', "switchTab('queue')") +
@@ -8389,6 +8859,265 @@ function firstAllowedTab() {
   }
   return 'overview';
 }
+let contentState = {drafts: [], categories: [], accounts: {}, admin: false, timezone: ''};
+let contentEditId = 0;
+let contentCategoryEditId = 0;
+let contentEditVersion = 0;
+let contentCategoryVersion = 0;
+let contentTargets = [];
+let contentSharedMedia = '';
+let contentPickerIndex = -1;
+let contentEditSession = 0;
+const contentDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const contentStatuses = {
+  draft: '草稿', review: '待审核', returned: '已退回', approved: '已批准',
+  archived: '已归档', removed: '记录已移除', published: '平台已发布',
+  platform_failed: '平台拒发', buffer_accepted: '已提交 Buffer'
+};
+const contentEl = id => document.getElementById(id);
+
+async function contentRequest(url, method = 'GET', data) {
+  const options = {method};
+  if (data instanceof FormData) options.body = data;
+  else if (data !== undefined) {
+    options.headers = {'Content-Type': 'application/json'};
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(url, options);
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(typeof result.detail === 'string' ? result.detail : (result.detail?.[0]?.msg || String(response.status)));
+  }
+  return result;
+}
+function contentMessage(message = '') {
+  contentEl('contentStatus').textContent = message;
+}
+async function contentLoad() {
+  try {
+    contentState = await contentRequest('/api/content');
+    contentEl('contentCategoryPanel').hidden = !contentState.admin;
+    const categories = new Map(contentState.categories.map(category => [category.id, category.name]));
+    const action = (row, label, action) => `<button type="button" class="sec sm" onclick="contentDecide(${row.id}, '${action}', this)">${label}</button>`;
+    contentEl('contentItems').innerHTML = contentState.drafts.map(row => {
+      const state = row.status;
+      const edit = ['draft', 'returned'].includes(state);
+      const actions = [
+        `<button type="button" class="sec sm" onclick="contentEdit(${row.id})">${edit ? '编辑草稿' : '查看内容'}</button>`,
+        edit ? action(row, '提交审核', 'submit') : '',
+        state === 'review' ? action(row, '撤回审核', 'withdraw') : '',
+        state === 'review' && contentState.admin ? action(row, '批准发布', 'approve') + action(row, '退回修改', 'return') : '',
+        edit || state === 'approved' ? action(row, '归档内容', 'archive') : ''
+      ];
+      const deliveries = row.deliveries.map(item => {
+        const status = contentStatuses[item.status] || STATUS_LABELS[item.status] || item.status;
+        return `<li>${esc(item.account)} · ${esc(status)}${item.scheduled_at ? ' · ' + esc(item.scheduled_at.slice(0, 16).replace('T', ' ')) : ''}${item.error_msg ? ' · ' + esc(item.error_msg) : ''}</li>`;
+      }).join('');
+      return `<article class="card">
+        <div class="card-h"><h4>${esc(row.data.title || '未命名草稿')}</h4><span class="badge">${esc(contentStatuses[state])}</span></div>
+        <p class="muted">${[row.author, categories.get(row.category_id), row.data.targets.map(target => target.account).join(', ')].filter(Boolean).map(esc).join(' · ')}</p>
+        ${row.review_note ? `<p>${esc(row.review_note)}</p>` : ''}
+        ${row.schedule_error ? `<p class="status-failed">${esc(row.schedule_error)}</p>` : ''}
+        ${deliveries ? `<ul>${deliveries}</ul>` : ''}
+        <div class="row">${actions.join('')}</div>
+      </article>`;
+    }).join('') || '<p class="muted">还没有内容草稿。</p>';
+    contentEl('contentCategories').innerHTML = contentState.categories.map(category => `<div class="list-item">
+      <span>${esc(category.name)} · ${JSON.parse(category.weekdays).map(day => contentDays[day]).join('、')} · ${esc(category.time)} · ${category.enabled ? '已启用' : '已暂停'}</span>
+      <button type="button" class="sec sm" onclick="contentEditCategory(${category.id})">编辑主题</button>
+    </div>`).join('');
+  } catch (error) {
+    contentMessage(error.message);
+  }
+}
+async function contentEdit(id) {
+  if (!contentState.timezone) await contentLoad();
+  if (!contentState.timezone) return;
+  const row = contentState.drafts.find(item => item.id === id);
+  const data = row?.data || {};
+  contentEditSession++;
+  contentEditId = id;
+  contentEditVersion = row?.version || 0;
+  contentTargets = (data.targets || []).map(target => ({...target}));
+  contentSharedMedia = data.media || '';
+  const form = contentEl('contentEditor');
+  form.querySelectorAll('input, textarea, select, button').forEach(element => {
+    element.disabled = !!row && !['draft', 'returned'].includes(row.status) && element.id !== 'contentCloseEditor';
+  });
+  contentEl('contentTitle').value = data.title || '';
+  contentEl('contentMain').value = data.content || '';
+  contentEl('contentCategory').innerHTML = '<option value="">各账号单独排期</option>' + contentState.categories.map(category =>
+    `<option value="${category.id}">${esc(category.name)}</option>`).join('');
+  contentEl('contentCategory').value = data.category_id || '';
+  contentEl('contentRepeat').value = data.repeat_limit || 0;
+  contentEl('contentCooldown').value = data.cooldown_days || 7;
+  contentEl('contentTimezone').textContent = contentState.timezone;
+  form.hidden = false;
+  contentRenderTargets();
+  form.scrollIntoView({block: 'nearest'});
+}
+function contentEditable() {
+  const row = contentState.drafts.find(item => item.id === contentEditId);
+  return !row || ['draft', 'returned'].includes(row.status);
+}
+function contentMediaName(ref) {
+  return ref?.startsWith('upload:') ? '已上传素材' : (ref || '无素材');
+}
+function contentRenderTargets() {
+  const disabled = contentEditable() ? '' : 'disabled';
+  const categoryMode = Boolean(contentEl('contentCategory').value);
+  contentEl('contentRepeatFields').hidden = !categoryMode;
+  contentEl('contentAccount').innerHTML = Object.entries(contentState.accounts)
+    .filter(([account]) => !contentTargets.some(target => target.account === account))
+    .map(([account, platform]) => `<option value="${esc(account)}">${esc(account)} · ${esc(platform)}</option>`).join('');
+  contentEl('contentSharedMedia').textContent = contentMediaName(contentSharedMedia);
+  contentEl('contentTargets').innerHTML = contentTargets.map((target, index) => `<fieldset class="card">
+    <legend>${esc(target.account)}</legend>
+    <div class="row">
+      <label><input type="checkbox" ${target.content == null ? 'checked' : ''} ${disabled} onchange="contentTargets[${index}].content=this.checked?null:document.getElementById('contentMain').value;contentRenderTargets()"> 使用主文案</label>
+      <button type="button" class="ghost sm" ${disabled} onclick="contentTargets.splice(${index},1);contentRenderTargets()">移除账号</button>
+    </div>
+    <label class="field"><span class="lbl">账号文案</span><textarea rows="2" maxlength="30000" ${target.content == null ? 'readonly' : disabled} oninput="contentTargets[${index}].content=this.value">${esc(target.content ?? contentEl('contentMain').value)}</textarea></label>
+    ${categoryMode ? '' : `<label class="field"><span class="lbl">发布时间</span><input type="datetime-local" ${disabled} value="${esc(target.scheduled_at?.slice(0, 16) || '')}" onchange="contentTargets[${index}].scheduled_at=this.value"></label>`}
+    <div class="row">
+      <button type="button" class="sec sm" ${disabled} onclick="contentSetMedia(${index}, null)">使用共享素材</button>
+      <button type="button" class="sec sm" ${disabled} onclick="contentPickMedia(${index})">选择 NAS 素材</button>
+      <label class="file-btn">上传素材<input type="file" accept="image/*,video/*" ${disabled} onchange="contentUpload(this, ${index})"></label>
+      <button type="button" class="ghost sm" ${disabled} onclick="contentSetMedia(${index}, '')">无素材</button>
+      <span class="muted">${esc(contentMediaName(target.media ?? contentSharedMedia))}</span>
+      ${target.media ?? contentSharedMedia ? `<button type="button" class="ghost sm" onclick="contentPreview(${index})">预览素材</button>` : ''}
+    </div>
+  </fieldset>`).join('');
+}
+function contentAddTarget() {
+  const account = contentEl('contentAccount').value;
+  if (!account) return;
+  contentTargets.push({account, content: null, media: null, scheduled_at: null});
+  contentRenderTargets();
+}
+function contentSetMedia(index, ref) {
+  if (index === -1) contentSharedMedia = ref;
+  else if (contentTargets[index]) contentTargets[index].media = ref;
+  contentRenderTargets();
+}
+function contentPreview(index) {
+  const ref = index === -1 ? contentSharedMedia : (contentTargets[index]?.media ?? contentSharedMedia);
+  if (!ref) return;
+  if (!ref.startsWith('upload:')) {
+    openNasMediaPreview(ref, ref.split('/').pop());
+    return;
+  }
+  const url = '/api/content/media?ref=' + encodeURIComponent(ref);
+  contentEl('mediaModalBody').innerHTML = isVideoFile(ref)
+    ? `<video src="${url}" controls playsinline style="max-width:100%;max-height:70vh"></video>`
+    : `<img src="${url}" alt="" style="max-width:100%;max-height:70vh">`;
+  contentEl('mediaModalTitle').textContent = '预览素材';
+  contentEl('mediaModalFp').textContent = '';
+  contentEl('mediaModal').style.display = 'flex';
+}
+function contentPickMedia(index) {
+  contentPickerIndex = index;
+  openNasModal('content');
+}
+async function contentUpload(input, index) {
+  const file = input.files[0];
+  if (!file) return;
+  const session = contentEditSession;
+  const account = index === -1 ? null : contentTargets[index]?.account;
+  const data = new FormData();
+  data.append('media', file);
+  input.disabled = true;
+  try {
+    const result = await contentRequest('/api/content/media', 'POST', data);
+    const position = account ? contentTargets.findIndex(target => target.account === account) : -1;
+    if (session === contentEditSession && (!account || position >= 0)) contentSetMedia(position, result.ref);
+    contentMessage(result.name);
+  } catch (error) {
+    contentMessage(error.message);
+  } finally {
+    input.disabled = false;
+    input.value = '';
+  }
+}
+async function contentSave(event) {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  try {
+    await contentRequest('/api/content/drafts/' + contentEditId, 'PUT', {
+      title: contentEl('contentTitle').value, content: contentEl('contentMain').value,
+      media: contentSharedMedia, category_id: Number(contentEl('contentCategory').value) || null,
+      repeat_limit: Number(contentEl('contentRepeat').value), cooldown_days: Number(contentEl('contentCooldown').value),
+      targets: contentTargets, version: contentEditVersion
+    });
+    contentEl('contentEditor').hidden = true;
+    contentMessage('草稿已保存');
+    await contentLoad();
+  } catch (error) {
+    contentMessage(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+async function contentDecide(id, action, button) {
+  const row = contentState.drafts.find(item => item.id === id);
+  let note = '';
+  if (action === 'return') {
+    note = prompt('退回原因', '');
+    if (note === null) return;
+  }
+  if (action === 'approve' && !confirm('确认批准并按计划发布？')) return;
+  if (action === 'archive' && !confirm('归档会停止后续轮播，已进入发送队列的帖子仍按计划发布。确认归档？')) return;
+  button.disabled = true;
+  try {
+    await contentRequest('/api/content/drafts/' + id + '/decision', 'POST', {action, note, version: row.version});
+    if (contentEditId === id) contentEl('contentEditor').hidden = true;
+    contentMessage('');
+    await contentLoad();
+  } catch (error) {
+    contentMessage(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+function contentEditCategory(id) {
+  contentCategoryEditId = id;
+  const row = contentState.categories.find(category => category.id === id);
+  contentCategoryVersion = row?.version || 0;
+  const selected = row ? JSON.parse(row.weekdays) : [0,1,2,3,4];
+  contentEl('contentCategoryName').value = row?.name || '';
+  contentEl('contentCategoryTime').value = row?.time || '09:00';
+  contentEl('contentCategoryEnabled').checked = row ? Boolean(row.enabled) : true;
+  contentEl('contentWeekdays').innerHTML = contentDays.map((name, index) =>
+    `<label><input type="checkbox" name="theme-day" value="${index}" ${selected.includes(index) ? 'checked' : ''}> ${name}</label>`).join('');
+  contentEl('contentCategoryEditor').hidden = false;
+}
+async function contentSaveCategory(event) {
+  event.preventDefault();
+  event.submitter.disabled = true;
+  try {
+    await contentRequest('/api/content/categories/' + contentCategoryEditId, 'PUT', {
+      name: contentEl('contentCategoryName').value, time: contentEl('contentCategoryTime').value,
+      enabled: contentEl('contentCategoryEnabled').checked, version: contentCategoryVersion,
+      weekdays: [...contentEl('contentWeekdays').querySelectorAll(':checked')].map(node => Number(node.value))
+    });
+    contentEl('contentCategoryEditor').hidden = true;
+    contentMessage('');
+    await contentLoad();
+    if (!contentEl('contentEditor').hidden) {
+      const select = contentEl('contentCategory');
+      const current = select.value;
+      select.innerHTML = '<option value="">各账号单独排期</option>' + contentState.categories.map(category =>
+        `<option value="${category.id}">${esc(category.name)}</option>`).join('');
+      select.value = current;
+    }
+  } catch (error) {
+    contentMessage(error.message);
+  } finally {
+    event.submitter.disabled = false;
+  }
+}
+
 function switchTab(tab) {
   if (tab === 'weekly') tab = 'queue';
   if (tab === 'telegram') { switchTab('manual'); showManualPlatform('telegram'); return; }
@@ -8405,7 +9134,7 @@ function switchTab(tab) {
   try { history.replaceState(null, '', '#' + tab); } catch {}
   window.scrollTo(0, 0);
   if (tab === 'overview') renderOverview();
-  if (tab === 'manual') updateBatchUi();
+  if (tab === 'manual') { updateBatchUi(); if (hasPerm('manual')) contentLoad(); }
   if (tab === 'queue') { loadPosts(); loadCalendar(); }
   if (tab === 'analytics') { loadSummary(); loadAnalytics(); loadHeatmap(); }
   if (tab === 'ai') { loadAiSettings(); initAiPlan(); }
@@ -9198,8 +9927,8 @@ async function loadNasDir(subpath) {
   const box = document.getElementById('nasList');
   let html = '';
   data.dirs.forEach(d => {
-    html += `<div class="nas-item" onclick="loadNasDir('${d.rel_path.replace(/'/g, "\\'")}')">
-      <span>📁 ${d.name}</span><span class="muted">进入 &gt;</span>
+    html += `<div class="nas-item" data-path="${esc(d.rel_path)}" onclick="loadNasDir(this.dataset.path)">
+      <span>📁 ${esc(d.name)}</span><span class="muted">进入 &gt;</span>
     </div>`;
   });
   const isFolderPick = (nasMode === 'folder' || nasMode === 'longdir');
@@ -9208,31 +9937,30 @@ async function loadNasDir(subpath) {
   }
   data.files.forEach(f => {
     const checked = nasSelected.has(f.rel_path) ? 'checked' : '';
-    const relArg = esc(f.rel_path).replace(/'/g, "\\'");
-    const nameArg = esc(f.name).replace(/'/g, "\\'");
+    const mediaAttrs = `data-path="${esc(f.rel_path)}" data-name="${esc(f.name)}"`;
     const thumbUrl = '/api/nas-media/thumb?subpath=' + encodeURIComponent(f.rel_path);
-    const thumbHtml = `<div class="thumb nas-thumb" onclick="event.preventDefault();event.stopPropagation();openNasMediaPreview('${relArg}', '${nameArg}')" title="点击预览 / 播放">${f.is_video ? '<span class="play">▶</span>' : ''}<img loading="lazy" src="${thumbUrl}" alt="" onerror="this.parentElement.classList.add('none');this.remove();"></div>`;
+    const thumbHtml = `<div class="thumb nas-thumb" ${mediaAttrs} onclick="event.preventDefault();event.stopPropagation();openNasMediaPreview(this.dataset.path, this.dataset.name)" title="点击预览 / 播放">${f.is_video ? '<span class="play">▶</span>' : ''}<img loading="lazy" src="${thumbUrl}" alt="" onerror="this.parentElement.classList.add('none');this.remove();"></div>`;
     if (!isFolderPick) {
       html += `<div class="nas-file-row">
         <label class="nas-file-main">
-          <input type="checkbox" name="nasPick" ${checked} onchange="toggleNasFile('${relArg}', '${nameArg}', ${f.size_mb}, this.checked)">
+          <input type="checkbox" name="nasPick" ${checked} ${mediaAttrs} onchange="toggleNasFile(this.dataset.path, this.dataset.name, ${f.size_mb}, this.checked)">
           ${thumbHtml}
           <span class="nas-file-name" title="${esc(f.name)}">${esc(f.name)}</span>
         </label>
         <div style="display:flex;align-items:center;gap:8px;flex:none;">
           <span class="muted" style="font-size:12px;">${f.size_mb} MB</span>
-          <button type="button" class="sec sm" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">预览</button>
+          <button type="button" class="sec sm" ${mediaAttrs} onclick="openNasMediaPreview(this.dataset.path, this.dataset.name)">预览</button>
         </div>
       </div>`;
     } else {
       html += `<div class="nas-file-row">
-        <div class="nas-file-main" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">
+        <div class="nas-file-main" ${mediaAttrs} onclick="openNasMediaPreview(this.dataset.path, this.dataset.name)">
           ${thumbHtml}
           <span class="nas-file-name" title="${esc(f.name)}">${esc(f.name)}</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex:none;">
           <span class="muted" style="font-size:12px;">${f.size_mb} MB</span>
-          <button type="button" class="sec sm" onclick="openNasMediaPreview('${relArg}', '${nameArg}')">预览</button>
+          <button type="button" class="sec sm" ${mediaAttrs} onclick="openNasMediaPreview(this.dataset.path, this.dataset.name)">预览</button>
         </div>
       </div>`;
     }
@@ -9246,6 +9974,12 @@ function toggleNasFile(relPath, name, sizeMb, checked) {
   updateNasCount();
 }
 function confirmNasSelect() {
+  if (nasMode === 'content') {
+    if (nasSelected.size !== 1) { alert('请选择一个素材文件'); return; }
+    contentSetMedia(contentPickerIndex, nasSelected.keys().next().value);
+    closeNasModal();
+    return;
+  }
   if (nasMode === 'longdir') {
     if (!nasCurrent) { alert('请选择媒体根目录下的子文件夹'); return; }
     document.getElementById('msLongDir').value = nasCurrent;
