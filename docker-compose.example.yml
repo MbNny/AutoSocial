@@ -13,6 +13,8 @@ services:
       - AUTOSOCIAL_ADMIN_USER=${AUTOSOCIAL_ADMIN_USER:-admin}
       # IANA timezone used for scheduling and the UI clock
       - AUTOSOCIAL_TZ=${AUTOSOCIAL_TZ:-UTC}
+      # UI language: en (default) or zh-CN
+      - AUTOSOCIAL_LANG=${AUTOSOCIAL_LANG:-en}
       # Optional: default AI provider key/model (can also be set in the UI)
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - XBOT_AI_MODEL=${XBOT_AI_MODEL:-}
