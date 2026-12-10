@@ -1,32 +1,42 @@
-# AutoSocial — Self-hosted Social Media Publisher & Scheduler
+# AutoSocial
 
-A self-hosted social media scheduling, media auto-fetching, deduplication, and analytics dashboard built with **FastAPI**, **APScheduler**, and **SQLite**. Designed to run in Docker on a NAS (Synology, Unraid, etc.) or any Linux box.
+English | [简体中文](README.zh-CN.md)
 
-> The web UI is in **Simplified Chinese**. Code comments and this README are in English.
+AutoSocial is a small self-hosted web app for scheduling social media posts from a local media folder. It is written in Python (FastAPI, APScheduler, SQLite) and runs in Docker, for example on a NAS or a Linux server.
 
-## Features
+It was built for one person's own use and is shared as-is. The web UI is in Simplified Chinese.
 
-- **Buffer GraphQL API publishing**: Schedule text, images, and videos to X, Threads, Instagram, Facebook Pages, LinkedIn, and TikTok channels connected to one or more Buffer organizations. No browser automation.
-- **Bluesky direct publishing (AT Protocol)** using App Passwords: link/hashtag facets, auto-compressed images, video upload via `video.bsky.app`, and adult/sensitive self-labels.
-- **Telegram direct publishing**: send media from your library to Telegram channels or chats through your own bot.
-- **Media auto-watch engine**:
-  - Recursive folder scanning (skips `@eaDir`, `#recycle`, and hidden files).
-  - SHA-256 deduplication so the same file is never posted twice to an account.
-  - `ffprobe` video duration filter (skips videos longer than 140 s).
-  - Interval scheduling (`minutes` / `hours` / `days` / `weeks` / `months`) with overnight active windows (e.g. `20:00~01:00`), or fixed daily time slots.
-- **Content & AI tools**: multi-caption `---` pools, categorized caption library with cooldowns, version history, and AI copywriting / posting plans (OpenAI or Google Gemini, your own key).
-- **Queue, history & analytics**: pending queue, searchable history, engagement syncing, and top-media rankings with one-click repost.
-- **Users & roles**: built-in admin account plus operator/viewer users with per-page permissions (HTTP Basic Auth).
-- **Restricted public media relay**: short-lived tokens at `/public-media/{token}` (`GET`, `HEAD`, HTTP `Range`) so Buffer can fetch your media over HTTPS while everything else stays behind the login.
+## What it does
+
+- **Publishes through Buffer** (GraphQL API) to the X, Threads, Instagram, Facebook Pages, LinkedIn, and TikTok channels connected to your Buffer organizations. Supports text, images, and video. Multiple Buffer organizations can be added.
+- **Publishes to Bluesky** directly over the AT Protocol, using an App Password. Links and hashtags are turned into facets, large images are compressed, videos are uploaded through `video.bsky.app`, and posts can carry adult/sensitive self-labels.
+- **Sends media to Telegram** channels or chats through a bot you create.
+- **Watches media folders** on a schedule:
+  - Scans folders recursively and skips `@eaDir`, `#recycle`, and hidden files.
+  - Remembers each file's SHA-256 hash so a file is not posted to the same account twice.
+  - Skips videos longer than 140 seconds (checked with `ffprobe`).
+  - Runs at an interval (minutes to months) inside an active time window, which may cross midnight (e.g. `20:00~01:00`), or at fixed times of day.
+- **Manages captions**: random pick from several captions separated by `---`, a caption library with categories, a cooldown before a caption is reused (default 7 days), and edit history.
+- **Optional AI helpers**: draft captions and suggest a posting plan from past results, using your own OpenAI or Google Gemini API key.
+- **Queue, history, and basic analytics**: pending queue, searchable post history, engagement numbers synced from the platforms, and a list of the best-performing media that can be queued again.
+- **Users**: a built-in admin account plus operator and viewer users with per-page permissions, using HTTP Basic Auth.
+- **Media relay for Buffer**: Buffer needs a public URL to fetch media, so each media post gets a random link under `/public-media/{token}` that expires after 48 hours. Every other route requires a login.
+
+## Limitations
+
+- Only one container instance per data folder (SQLite).
+- Buffer media posts need a public HTTPS address for `/public-media/*`, for example through Cloudflare Tunnel.
+- Analytics depend on what Buffer and Bluesky return and may be incomplete.
+- There is no automated test suite yet.
 
 ## Requirements
 
 - Docker and Docker Compose v2
-- A folder with your images/videos that the container can read
+- A folder with your images and videos that the container can read
 - At least one publishing target:
-  - **Buffer**: a Buffer account with an API key (Buffer → Settings → API). For media posts you also need a public HTTPS URL that points to this app (see *Media relay* below).
+  - **Buffer**: a Buffer account and API key (Buffer → Settings → API). Media posts also need a public HTTPS URL for this app (see *Media relay* below).
   - **Bluesky**: a handle and an [App Password](https://bsky.app/settings/app-passwords).
-  - **Telegram**: a bot token from `@BotFather`, with the bot added to your channel/chat.
+  - **Telegram**: a bot token from `@BotFather`, with the bot added to your channel or chat.
 - Optional: an OpenAI or Gemini API key for the AI features.
 
 ## Quick start
@@ -45,45 +55,45 @@ Open `http://<host-ip>:8090`, sign in as `admin` with the password from `.env`, 
 
 ## Configuration
 
-All settings are environment variables (put them in `.env`, which Compose reads automatically):
+Settings are environment variables. Put them in `.env`, which Compose reads automatically.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `AUTOSOCIAL_ADMIN_PASSWORD` | **yes** | – | Password of the built-in admin account. Without it (and with no users created) every admin route returns 503. Can be changed later in the UI. |
+| `AUTOSOCIAL_ADMIN_PASSWORD` | **yes** | – | Password of the built-in admin account. If it is empty and no users exist, admin routes return 503. It can be changed later in the UI. |
 | `AUTOSOCIAL_ADMIN_USER` | no | `admin` | Username of the built-in admin account. |
 | `AUTOSOCIAL_TZ` | no | `TZ`, then `UTC` | IANA timezone (e.g. `America/New_York`, `Asia/Tokyo`) for schedules, active windows, and the UI clock. |
-| `AUTOSOCIAL_DATA_DIR` | no | `/app/data` | Where the SQLite database, settings, thumbnails, and backups live. Mount it as a volume. |
+| `AUTOSOCIAL_DATA_DIR` | no | `/app/data` | Database, settings, thumbnails, and backups. Mount it as a volume. |
 | `AUTOSOCIAL_MEDIA_DIR` | no | `/app/nas_root` | Root of your media library inside the container. |
 | `OPENAI_API_KEY` | no | – | Default AI key if none is saved in the UI. |
 | `XBOT_AI_MODEL` | no | – | Default AI model name if none is saved in the UI. |
 | `CLOUDFLARED_TOKEN` | only with tunnel | – | Cloudflare Tunnel token for the optional `cloudflared` service. |
 
-API keys entered in the UI (Buffer, Bluesky, Telegram, AI) are stored in the data directory, never in the image.
+API keys entered in the UI (Buffer, Bluesky, Telegram, AI) are stored in the data folder, not in the image.
 
 ## Media relay for Buffer (optional)
 
-Buffer downloads media from a public URL, so media posts through Buffer need HTTPS access to `/public-media/*`. One way is Cloudflare Tunnel:
+Buffer downloads media from a public URL, so media posts through Buffer need HTTPS access to `/public-media/*`. One way to do this is Cloudflare Tunnel:
 
 1. In Cloudflare Zero Trust, create a tunnel and a public hostname (e.g. `media.example.com`) that points to `http://localhost:8090`.
-2. **Restrict the hostname to the path `^/public-media/.*$`** and return 404 for everything else. The admin UI is password-protected, but it should still not be on the internet.
+2. **Limit the hostname to the path `^/public-media/.*$`** and return 404 for everything else. The admin UI has a login, but it should still not be reachable from the internet.
 3. Put the tunnel token in `.env` as `CLOUDFLARED_TOKEN` and start with `docker compose --profile tunnel up -d`.
-4. In the UI, set the Buffer *public media base URL* to `https://media.example.com`.
+4. In the UI, set the Buffer public media domain (公网媒体域名) to `https://media.example.com`.
 
 Text-only Buffer posts, Bluesky, and Telegram do not need the relay.
 
 ## Data, backups, and upgrades
 
-- Everything lives in `./data` (`xbot.db`, settings, thumbnails, backups). Back up this folder.
-- The app makes a daily SQLite backup into `data/backups` and keeps the latest few; you can also back up manually in **Settings**.
-- Upgrade: `git pull && docker compose up -d --build`. Schema changes are migrated automatically on start.
+- All data is in `./data` (`xbot.db`, settings, thumbnails, backups). Back up this folder.
+- The app writes a daily SQLite backup to `data/backups` and keeps the latest 14. You can also start a backup in **Settings**.
+- To upgrade: `git pull && docker compose up -d --build`. Database changes are applied automatically on start.
 
 ## Security notes
 
-- Always set a strong `AUTOSOCIAL_ADMIN_PASSWORD`. Basic Auth sends the password on every request, so use HTTPS or keep the UI on your LAN/VPN.
-- Never commit `docker-compose.yml`, `.env`, or `data/`.
+- Set a strong `AUTOSOCIAL_ADMIN_PASSWORD`. Basic Auth sends the password with every request, so use HTTPS or keep the UI on your LAN or VPN.
+- Do not commit `docker-compose.yml`, `.env`, or `data/`.
 - Only expose `/public-media/*` to the internet (see above).
-- Automated posting may be subject to each platform's terms of service. You are responsible for how you use it.
+- Automated posting is subject to each platform's terms of service. Check them before use.
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE)
