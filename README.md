@@ -19,6 +19,11 @@ It was built for one person's own use and is shared as-is. The web UI is availab
 - **Manages captions**: random pick from several captions separated by `---`, a caption library with categories, a cooldown before a caption is reused (default 7 days), and edit history.
 - **Optional AI helpers**: draft captions and suggest a posting plan from past results, using your own OpenAI or Google Gemini API key.
 - **Queue, history, and basic analytics**: pending queue, searchable post history, engagement numbers synced from the platforms, and a list of the best-performing media that can be queued again.
+- **Publishing calendar**: a week or month view of every account's scheduled posts, using the same filters as the queue.
+- **AI Tools menu**: smart scheduling (media scored from past results, a daily post cap, and spacing between posts), caption generation, and the AI settings, all in one menu.
+- **Queue editing**: change the time and text of pending or failed posts, reschedule the filtered posts at a fixed interval, and pause automatic sending for one account. Manual "Send now" still works while paused.
+- **Safer sending**: if a send times out, the connection drops, or the server restarts mid-send, the post is marked "To verify" and checked against Buffer. It is resent only if Buffer does not have it, so a post is not published twice.
+- **Telegram alerts**: a message when a post fails for good, a Buffer channel disconnects, or a watch rule is running low on material. Each alert is sent once.
 - **Users**: a built-in admin account plus operator and viewer users with per-page permissions, using HTTP Basic Auth.
 - **Media relay for Buffer**: Buffer needs a public URL to fetch media, so each media post gets a random link under `/public-media/{token}` that expires after 48 hours. Every other route requires a login.
 
